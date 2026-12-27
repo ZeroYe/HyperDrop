@@ -1,0 +1,1043 @@
+//! On-demand log & environment analyzer for user self-diagnosis and privacy-safe feedback.
+use hyperdrop_core::{AppConfig, paths};
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+};
+
+const MAX_READ_BYTES: u64 = 512 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    Ok,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct DiagnosticIssue {
+    pub severity: Severity,
+    pub title: String,
+    pub count: usize,
+    pub evidence: String,
+    pub cause: String,
+    pub suggestion: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LogStats {
+    pub lines_scanned: usize,
+    pub discovered_events: usize,
+    pub sessions_connected: usize,
+    pub transfers_completed: usize,
+    pub transfers_failed: usize,
+    pub code_36018_count: usize,
+    pub tcp_timeout_count: usize,
+    pub auth_error_count: usize,
+    pub clipboard_sync_count: usize,
+    pub disconnect_count: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct DiagnosticReport {
+    pub generated_at: String,
+    pub app_version: String,
+    pub os_arch: String,
+    pub log_path: String,
+    pub log_size_bytes: u64,
+    pub current_run_only: bool,
+    pub overall: Severity,
+    pub stats: LogStats,
+    pub env_notes: Vec<String>,
+    pub issues: Vec<DiagnosticIssue>,
+}
+
+impl DiagnosticReport {
+    pub fn overall_label(&self) -> &'static str {
+        match self.overall {
+            Severity::Ok => "未发现异常",
+            Severity::Warn => "发现潜在提示",
+            Severity::Error => "发现异常原因",
+        }
+    }
+
+    /// True when diagnostics detected a Windows Firewall block/gap or inbound UDP/TCP
+    /// symptoms that the one-click UAC firewall helper can fix.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn has_firewall_issue(&self) -> bool {
+        self.issues.iter().any(|i| {
+            i.title.contains("防火墙")
+                || i.title.contains("入站 UDP")
+                || i.title.contains("入站 MiExpress")
+        })
+    }
+
+    /// Generate a privacy-redacted Markdown summary ready for GitHub Issues or email feedback.
+    pub fn to_feedback_markdown(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "### HyperDrop（澎湃快传）日志诊断报告 (v{})\n\n",
+            self.app_version
+        ));
+        out.push_str(&format!("- 诊断时间：{}\n", self.generated_at));
+        out.push_str(&format!("- 系统环境：{}\n", self.os_arch));
+        out.push_str(&format!(
+            "- 分析范围：{}\n",
+            if self.current_run_only {
+                "仅本次运行"
+            } else {
+                "全部近期日志"
+            }
+        ));
+        out.push_str(&format!(
+            "- 日志文件：{}（{} KB，已扫描 {} 行）\n",
+            redact_sensitive(&self.log_path),
+            self.log_size_bytes / 1024,
+            self.stats.lines_scanned
+        ));
+        out.push_str(&format!("- 总体状态：{}\n", self.overall_label()));
+        out.push_str(&format!(
+            "- 统计：发现设备 {} 次 · 建连 {} 次 · 成功传输 {} · 失败传输 {} · 36018 错误 {} · TCP 超时 {} · 剪贴板同步 {} · 断连 {}\n\n",
+            self.stats.discovered_events,
+            self.stats.sessions_connected,
+            self.stats.transfers_completed,
+            self.stats.transfers_failed,
+            self.stats.code_36018_count,
+            self.stats.tcp_timeout_count,
+            self.stats.clipboard_sync_count,
+            self.stats.disconnect_count,
+        ));
+        if !self.env_notes.is_empty() {
+            out.push_str("#### 环境检查\n");
+            for note in &self.env_notes {
+                out.push_str(&format!("- {}\n", redact_sensitive(note)));
+            }
+            out.push('\n');
+        }
+        if self.issues.is_empty() {
+            out.push_str("#### 检测结果\n未在近期日志中检测到典型传输故障。\n");
+        } else {
+            out.push_str("#### 检测到的问题\n");
+            for (idx, issue) in self.issues.iter().enumerate() {
+                let tag = match issue.severity {
+                    Severity::Error => "错误",
+                    Severity::Warn => "提示",
+                    Severity::Ok => "正常",
+                };
+                out.push_str(&format!(
+                    "\n{}. **[{}] {}**（出现 {} 次）\n",
+                    idx + 1,
+                    tag,
+                    issue.title,
+                    issue.count
+                ));
+                if !issue.evidence.is_empty() {
+                    out.push_str(&format!("   - 日志摘要：`{}`\n", redact_sensitive(&issue.evidence)));
+                }
+                out.push_str(&format!("   - 可能原因：{}\n", issue.cause));
+                out.push_str(&format!("   - 建议操作：{}\n", issue.suggestion));
+            }
+        }
+        out.push_str("\n> 说明：此报告已自动隐藏本机用户名、公网 IP、令牌与剪贴板内容，可直接粘贴至 GitHub Issue 或邮件反馈至 lizijin542@gmail.com。\n");
+        out
+    }
+}
+
+/// Mask usernames, public/CGNAT IPv4s, tokens, cookies, and auth secrets before displaying or copying feedback reports.
+pub fn redact_sensitive(input: &str) -> String {
+    let mut s = input.to_string();
+    // Redact Windows user paths: C:\Users\<name> -> C:\Users\***
+    s = redact_path_segment(&s, "\\Users\\", '\\');
+    s = redact_path_segment(&s, "\\users\\", '\\');
+    s = redact_path_segment(&s, "/home/", '/');
+    // Redact common key=value or JSON token fields (never leak credentials/IPC tokens).
+    for key in [
+        "token",
+        "auth",
+        "serviceToken",
+        "passToken",
+        "cUserId",
+        "ssecurity",
+        "nonce",
+        "cookie",
+        "Cookie",
+    ] {
+        s = redact_kv(&s, key);
+    }
+    redact_public_ipv4(&s)
+}
+
+fn is_local_or_bench_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || (a == 198 && (b == 18 || b == 19)) // Fake-IP / TUN benchmark range
+}
+
+/// Redacts non-local (public and CGNAT 100.64.0.0/10) IPv4 literals while keeping RFC1918
+/// LAN / P2P (`192.168.x.x`) and TUN (`198.18.x.x`) addresses intact for network diagnostics.
+fn redact_public_ipv4(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut last_copied = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit()
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'.'))
+        {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            let cand = &input[start..i];
+            let followed_by_alnum = i < bytes.len() && bytes[i].is_ascii_alphanumeric();
+            if !followed_by_alnum
+                && cand.bytes().filter(|&b| b == b'.').count() == 3
+                && let Ok(ip) = cand.parse::<std::net::Ipv4Addr>()
+                && !is_local_or_bench_ipv4(ip)
+            {
+                out.push_str(&input[last_copied..start]);
+                out.push_str("<redacted-ip>");
+                last_copied = i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&input[last_copied..]);
+    out
+}
+
+/// Slices a combined daemon log to the most recent daemon startup marker so the Diagnostics
+/// page defaults to the current session rather than stale historical errors.
+pub fn slice_current_run_log(text: &str) -> &str {
+    const MARKERS: [&str; 2] = [
+        "独立纯 Rust 协议后台服务已启动",
+        "daemon IPC listening on",
+    ];
+    for marker in MARKERS {
+        if let Some(pos) = text.rfind(marker) {
+            let line_start = text[..pos].rfind('\n').map_or(0, |idx| idx + 1);
+            return &text[line_start..];
+        }
+    }
+    text
+}
+
+fn redact_path_segment(input: &str, marker: &str, sep: char) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(marker) {
+        let end_marker = pos + marker.len();
+        out.push_str(&rest[..end_marker]);
+        let after = &rest[end_marker..];
+        if let Some(next_sep) = after.find(sep) {
+            if next_sep > 0 {
+                out.push_str("***");
+            }
+            rest = &after[next_sep..];
+        } else if !after.is_empty() {
+            let end_word = after
+                .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',' || c == ')')
+                .unwrap_or(after.len());
+            out.push_str("***");
+            rest = &after[end_word..];
+        } else {
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_kv(input: &str, key: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(key) {
+        let after_key = &rest[pos + key.len()..];
+        let trimmed_eq = after_key
+            .strip_prefix('=')
+            .or_else(|| after_key.strip_prefix("\":\""))
+            .or_else(|| after_key.strip_prefix("\": \""))
+            .or_else(|| after_key.strip_prefix(":\""))
+            .or_else(|| after_key.strip_prefix(": "));
+        if let Some(val_start) = trimmed_eq {
+            let prefix_len = pos + key.len() + (after_key.len() - val_start.len());
+            out.push_str(&rest[..prefix_len]);
+            let val_end = val_start
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';' | '}' | ')')
+                })
+                .unwrap_or(val_start.len());
+            out.push_str("***");
+            rest = &val_start[val_end..];
+        } else {
+            let advance = pos + key.len();
+            out.push_str(&rest[..advance]);
+            rest = &rest[advance..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn read_tail_text(path: &Path, max_bytes: u64) -> (String, u64) {
+    let Ok(mut file) = File::open(path) else {
+        return (String::new(), 0);
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len > max_bytes {
+        let _ = file.seek(SeekFrom::Start(len - max_bytes));
+    }
+    let mut buf = Vec::new();
+    let _ = file.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    (text, len)
+}
+
+fn simple_timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format!("UNIX {secs}")
+}
+
+fn clip_line(line: &str) -> String {
+    let trimmed = line.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 140 {
+        trimmed.to_string()
+    } else {
+        let head: String = chars[..139].iter().collect();
+        format!("{head}…")
+    }
+}
+
+/// Core pure parser (unit-testable without touching filesystem or OS tools).
+pub fn analyze_log_text(
+    text: &str,
+    log_path: String,
+    log_size_bytes: u64,
+    env_notes: Vec<String>,
+    extra_issues: Vec<DiagnosticIssue>,
+) -> DiagnosticReport {
+    let mut stats = LogStats::default();
+
+    let mut mdns_discovered = 0usize;
+    let mut ui_discovered = 0usize;
+    let mut lyra_connected = 0usize;
+    let mut net_ready_connected = 0usize;
+    let mut core_failed = 0usize;
+    let mut app_failed = 0usize;
+
+    let mut ev_36018 = String::new();
+    let mut sdk_udp_blocked = 0usize;
+    let mut ev_sdk_udp = String::new();
+    let mut awaiting_mishare_sdk_assoc = false;
+    let mut p2p_addr_not_ready = 0usize;
+    let mut ev_p2p_10049 = String::new();
+    let mut tcp_rx_connect_core = 0usize;
+    let mut tcp_rx_connect_app = 0usize;
+    let mut ev_tcp_rx_connect = String::new();
+    let mut rx_transfer_timeouts_app = 0usize;
+    let mut rx_transfer_timeouts_ui = 0usize;
+    let mut ev_rx_transfer = String::new();
+    let mut tcp_tx_timeouts_app = 0usize;
+    let mut tcp_tx_timeouts_ui = 0usize;
+    let mut ev_tcp_tx = String::new();
+    let mut generic_miexpress_timeouts = 0usize;
+    let mut ev_generic_miexpress = String::new();
+    let mut mdns_empty = 0usize;
+    let mut ev_mdns_empty = String::new();
+    let mut auth_errs = 0usize;
+    let mut ev_auth = String::new();
+    let mut rejected = 0usize;
+    let mut ev_reject = String::new();
+    let mut net_changes = 0usize;
+    let mut ev_net = String::new();
+    let mut ev_disc = String::new();
+
+    for line in text.lines() {
+        stats.lines_scanned += 1;
+        if line.contains("instant device discovered") {
+            mdns_discovered += 1;
+        } else if line.contains("发现设备：") {
+            ui_discovered += 1;
+        }
+        if line.contains("Lyra 会话建立成功") {
+            lyra_connected += 1;
+        } else if line.contains("Networking ready ->") {
+            net_ready_connected += 1;
+        }
+        if line.contains("[mishare] task completed:") {
+            stats.transfers_completed += 1;
+        }
+
+        let is_cancel = line.contains("file receive cancelled")
+            || line.contains("file transfer task cancelled");
+        if !is_cancel {
+            if line.contains("[mishare] task failed:") {
+                core_failed += 1;
+            } else if line.contains("MiShare send failed")
+                || line.contains("MiShare receive failed")
+                || line.contains("发送失败：")
+                || line.contains("接收失败：")
+                || line.contains("接收失败 (")
+            {
+                app_failed += 1;
+            }
+        }
+
+        if line.contains("已同步来自对端的")
+            || line.contains("已同步来自 ")
+            || line.contains("剪贴板至对端")
+            || line.contains("已同步文本剪贴板至 ")
+            || line.contains("已同步图片剪贴板至 ")
+            || line.contains("ClipboardToast")
+        {
+            stats.clipboard_sync_count += 1;
+        }
+        if line.contains("reason=Some(36018)")
+            || line.contains("reason=36018")
+            || line.contains("MISHARE_P2P_CONFLICT")
+        {
+            stats.code_36018_count += 1;
+            ev_36018 = clip_line(line);
+        }
+        if line.contains("attach secondary P2P physical link")
+            || line.contains("os error 10049")
+            || line.contains("WSAEADDRNOTAVAIL")
+        {
+            p2p_addr_not_ready += 1;
+            ev_p2p_10049 = clip_line(line);
+        }
+        if line.contains("still awaiting inbound UDP association after 5s") {
+            sdk_udp_blocked += 1;
+            ev_sdk_udp = clip_line(line);
+            awaiting_mishare_sdk_assoc = false;
+        } else if line.contains("responded to inbound SDK port request:")
+            && line.contains("miLyraShareTransfer")
+        {
+            awaiting_mishare_sdk_assoc = true;
+        } else if line.contains("claimed incoming SDK channel:")
+            || line.contains("SDK media association received:")
+        {
+            awaiting_mishare_sdk_assoc = false;
+        } else if awaiting_mishare_sdk_assoc
+            && line.contains("inbound Close")
+            && line.contains("miLyraShareTransfer")
+            && (line.contains("reason=Some(52011)") || line.contains("reason=52011"))
+        {
+            sdk_udp_blocked += 1;
+            ev_sdk_udp = clip_line(line);
+            awaiting_mishare_sdk_assoc = false;
+        }
+
+        let is_rx_connect_timeout = line.contains("timed out waiting for phone to connect MiExpress TCP")
+            || line.contains("超时 (1000000)")
+            || line.contains("code=1000000");
+        let is_any_timeout = line.contains("timed out waiting for phone MiExpress message")
+            || line.contains("timed out waiting for MiExpress TCP file data")
+            || line.contains("timed out connecting MiExpress TCP")
+            || line.contains("MiExpress TCP write timed out");
+        if is_rx_connect_timeout {
+            if line.contains("[mishare] task failed:") {
+                tcp_rx_connect_core += 1;
+            } else if line.contains("MiShare receive failed")
+                || line.contains("接收失败：")
+                || line.contains("接收失败 (")
+                || line.contains("code=1000000")
+                || line.contains("超时 (1000000)")
+            {
+                tcp_rx_connect_app += 1;
+            }
+            ev_tcp_rx_connect = clip_line(line);
+        } else if is_any_timeout {
+            if line.contains("MiShare receive failed") {
+                rx_transfer_timeouts_app += 1;
+                ev_rx_transfer = clip_line(line);
+            } else if line.contains("接收失败：") || line.contains("接收失败 (") {
+                rx_transfer_timeouts_ui += 1;
+                if ev_rx_transfer.is_empty() {
+                    ev_rx_transfer = clip_line(line);
+                }
+            } else if line.contains("MiShare send failed")
+                || line.contains("timed out connecting MiExpress TCP")
+                || line.contains("MiExpress TCP write timed out")
+            {
+                tcp_tx_timeouts_app += 1;
+                ev_tcp_tx = clip_line(line);
+            } else if line.contains("发送失败：") {
+                tcp_tx_timeouts_ui += 1;
+                if ev_tcp_tx.is_empty() {
+                    ev_tcp_tx = clip_line(line);
+                }
+            } else if line.contains("[mishare] task failed:") {
+                generic_miexpress_timeouts += 1;
+                ev_generic_miexpress = clip_line(line);
+            }
+        }
+        if line.contains("mDNS discovery finished without a peer") {
+            mdns_empty += 1;
+            ev_mdns_empty = clip_line(line);
+        }
+        if line.contains("inbound certificate auth missing")
+            || line.contains("invalid account authentication")
+            || line.contains("invalid DER signature")
+            || line.contains("account authentication")
+                && (line.contains("ERROR") || line.contains("fail") || line.contains("mismatch"))
+        {
+            auth_errs += 1;
+            stats.auth_error_count += 1;
+            ev_auth = clip_line(line);
+        }
+        if line.contains("rejected service")
+            || line.contains("rejected file transfer")
+            || line.contains("phone rejected")
+        {
+            rejected += 1;
+            ev_reject = clip_line(line);
+        }
+        if line.contains("NetworkChanged") || line.contains("检测到网络变更") {
+            net_changes += 1;
+            ev_net = clip_line(line);
+        }
+        if line.contains("Physical link timed out") || line.contains("active session disconnected") {
+            stats.disconnect_count += 1;
+            ev_disc = clip_line(line);
+        }
+    }
+
+    stats.discovered_events = if mdns_discovered > 0 {
+        mdns_discovered
+    } else {
+        ui_discovered
+    };
+    stats.sessions_connected = if lyra_connected > 0 {
+        lyra_connected
+    } else {
+        net_ready_connected
+    };
+    stats.transfers_failed = if core_failed > 0 {
+        core_failed
+    } else {
+        app_failed
+    };
+
+    let tcp_rx_timeouts = if tcp_rx_connect_core > 0 {
+        tcp_rx_connect_core
+    } else {
+        tcp_rx_connect_app
+    };
+    let rx_transfer_timeouts = if rx_transfer_timeouts_app > 0 {
+        rx_transfer_timeouts_app
+    } else {
+        rx_transfer_timeouts_ui
+    };
+    let mut tcp_tx_timeouts = if tcp_tx_timeouts_app > 0 {
+        tcp_tx_timeouts_app
+    } else {
+        tcp_tx_timeouts_ui
+    };
+    if rx_transfer_timeouts == 0 && tcp_tx_timeouts == 0 && generic_miexpress_timeouts > 0 {
+        tcp_tx_timeouts = generic_miexpress_timeouts;
+        ev_tcp_tx = ev_generic_miexpress;
+    }
+    stats.tcp_timeout_count = tcp_rx_timeouts + rx_transfer_timeouts + tcp_tx_timeouts;
+
+    let mut issues = extra_issues;
+
+    if stats.code_36018_count > 0 {
+        issues.push(DiagnosticIssue {
+            severity: Severity::Error,
+            title: "平板/手机 → 电脑接收被中止（错误码 36018）".into(),
+            count: stats.code_36018_count,
+            evidence: ev_36018,
+            cause: "对端在认证完成后 5~36ms 内主动关闭了 pcmanager:miLyraShareTransfer（错误码 36018）。在 HyperOS 上常见于：电脑端未通过 PhysicalSync 声明 WifiCapabilities、电脑无可用 Wi-Fi 网卡/无线开关被关闭，或原版后台服务冲突。".into(),
+            suggestion: "1) 开启本机 Wi-Fi 无线开关（无需断开有线网，软件会自动临时接入手机 5GHz SoftAP 并在传完后自动恢复原 Wi-Fi）；2) 确认已卸载/停用原版 micont_service 与 MiPcContinuityService；3) 若仍出现 36018，请点击上方「复制脱敏报告」反馈。".into(),
+        });
+    }
+    if sdk_udp_blocked > 0 {
+        issues.push(DiagnosticIssue {
+            severity: Severity::Error,
+            title: "P2P 直连入站 UDP 媒体通道握手被拦截".into(),
+            count: sdk_udp_blocked,
+            evidence: ev_sdk_udp,
+            cause: "电脑已连上手机 5GHz 临时直连热点（DIRECT-...，网段 192.168.49.0/24）并下发 UDP 端口，但始终未收到手机发回的入站 UDP 关联包。Windows 会将每次随机生成的 DIRECT-... 热点识别为「公用网络（Public）」，仅放行「专用网络」的防火墙规则会静默拦截此流量；Clash/Mihomo/sing-box 的 TUN 模式也可能劫持 192.168.49.0/24。".into(),
+            suggestion: "1) 点击上方「一键放行防火墙（自动提权）」按钮，自动清理阻止规则并同时放行专用与公用网络下的 LocalSubnet + 192.168.49.0/24 入站 TCP/UDP；2) 在代理软件 TUN 绕过列表中添加 192.168.49.0/24（或暂时关闭 TUN 测试）。".into(),
+        });
+    }
+    if p2p_addr_not_ready > 0 {
+        issues.push(DiagnosticIssue {
+            severity: Severity::Warn,
+            title: "P2P 直连网卡 IPv4 地址尚未就绪（os error 10049）".into(),
+            count: p2p_addr_not_ready,
+            evidence: ev_p2p_10049,
+            cause: "连续重试或刚切换至手机 P2P 热点时，Windows 无线网卡的 192.168.49.x 地址仍处于 DHCP/DAD 过渡或旧热点残留状态，导致立即绑定 UDP 套接字失败。".into(),
+            suggestion: "新版已自动等待新热点 SSID 匹配并探测 UDP 可绑定后再发起连接；若连续失败后再次发送，请等待 2~3 秒让旧 P2P 配置文件完全断开。".into(),
+        });
+    }
+    if tcp_rx_timeouts > 0 {
+        issues.push(DiagnosticIssue {
+            severity: Severity::Error,
+            title: "入站 MiExpress 文件数据通道连接超时".into(),
+            count: tcp_rx_timeouts,
+            evidence: ev_tcp_rx_connect,
+            cause: "手机/平板无法连回电脑随机开放的 TCP 数据端口，通常是 Windows 防火墙（特别是 P2P 临时热点对应的「公用网络」规则）/杀软拦截、代理 TUN 接管，或路由器开启了 AP 隔离。".into(),
+            suggestion: "点击上方「一键放行防火墙（自动提权）」按钮放行专用与公用网络入站 TCP/UDP；对端关闭代理或启用绕过局域网（192.168.0.0/16）。".into(),
+        });
+    }
+    if rx_transfer_timeouts > 0 {
+        issues.push(DiagnosticIssue {
+            severity: Severity::Error,
+            title: "手机/平板 → 电脑 接收过程超时".into(),
+            count: rx_transfer_timeouts,
+            evidence: ev_rx_transfer,
+            cause: "手机已建立通道并发送文件清单，但在等待手机回应数据流或接收 TCP 文件分片时超时。常见原因：控制帧序号或 KCP 确认延迟、手机息屏/中途取消，或代理软件截断了 P2P/局域网回包。".into(),
+            suggestion: "保持手机亮屏直到接收完成；检查是否开启了接管局域网流量的代理 TUN；若仍复现，请点击「复制脱敏报告」查看具体卡住的阶段。".into(),
+        });
+    }
+    if tcp_tx_timeouts > 0 {
+        issues.push(DiagnosticIssue {
+            severity: Severity::Error,
+            title: "电脑 → 手机/平板 发送连接超时".into(),
+            count: tcp_tx_timeouts,
+            evidence: ev_tcp_tx,
+            cause: "电脑无法建立或维持与对端的 TCP 文件流连接，可能对端息屏锁屏、代理拦截局域网直连或对方尚未点击接收。".into(),
+            suggestion: "保持对端亮屏解锁、关闭或绕过局域网代理，确认双方在同一网段后重试。".into(),
+        });
+    }
+    if auth_errs > 0 {
+        issues.push(DiagnosticIssue {
+            severity: Severity::Error,
+            title: "设备账号证书或身份认证失败".into(),
+            count: auth_errs,
+            evidence: ev_auth,
+            cause: "本机缓存的对端证书不匹配，或双方未登录同一小米账号。".into(),
+            suggestion: "在「小米账号」页面中退出并重新扫码登录；确保手机/平板使用同一小米账号。".into(),
+        });
+    }
+    if rejected > 0 {
+        issues.push(DiagnosticIssue {
+            severity: Severity::Warn,
+            title: "对端拒绝了服务或文件传输请求".into(),
+            count: rejected,
+            evidence: ev_reject,
+            cause: "对端可能未开启互传/剪贴板开关，或主动取消了本次接收。".into(),
+            suggestion: "检查手机/平板系统设置中的「小米互传」与「跨设备剪贴板」开关。".into(),
+        });
+    }
+    if mdns_empty > 0 && stats.discovered_events == 0 {
+        issues.push(DiagnosticIssue {
+            severity: Severity::Warn,
+            title: "mDNS 局域网未发现任何小米设备".into(),
+            count: mdns_empty,
+            evidence: ev_mdns_empty,
+            cause: "局域网 UDP 5353 组播可能被防火墙/路由器拦截，或虚拟网卡/代理接管了默认网卡。".into(),
+            suggestion: "确认电脑网络为「专用网络」，关闭 Clash/Mihomo TUN 或添加局域网绕过，确认对端开启互传与 WLAN。".into(),
+        });
+    }
+    if stats.disconnect_count >= 2 {
+        issues.push(DiagnosticIssue {
+            severity: Severity::Warn,
+            title: "设备连接出现多次断开重连".into(),
+            count: stats.disconnect_count,
+            evidence: ev_disc,
+            cause: "对端息屏休眠、Wi-Fi 信号抖动或网络切换导致心跳超时。".into(),
+            suggestion: "如在传输大文件期间发生，建议保持对端亮屏并靠近路由器。".into(),
+        });
+    }
+    if net_changes >= 2 {
+        issues.push(DiagnosticIssue {
+            severity: Severity::Warn,
+            title: "检测到多次本机网络变更".into(),
+            count: net_changes,
+            evidence: ev_net,
+            cause: "切换 Wi-Fi / 以太网或开关代理 TUN 网卡触发了发现通道重置。".into(),
+            suggestion: "若非主动切换网络，请检查代理软件是否频繁重建虚拟网卡。".into(),
+        });
+    }
+
+    // Pre-redact evidence once here so the GPUI render loop never runs redaction per frame.
+    for issue in &mut issues {
+        if !issue.evidence.is_empty() {
+            issue.evidence = redact_sensitive(&issue.evidence);
+        }
+    }
+
+    issues.sort_by(|a, b| b.severity.cmp(&a.severity).then_with(|| b.count.cmp(&a.count)));
+    let overall = issues
+        .iter()
+        .map(|i| i.severity)
+        .max()
+        .unwrap_or(Severity::Ok);
+
+    DiagnosticReport {
+        generated_at: simple_timestamp(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        os_arch: format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH),
+        log_path,
+        log_size_bytes,
+        current_run_only: false,
+        overall,
+        stats,
+        env_notes,
+        issues,
+    }
+}
+
+/// Inspect local log files plus lightweight read-only environment checks.
+/// When `current_run_only` is true, slices the log tail from the latest daemon startup marker.
+pub fn run_diagnostics_with_scope(config: &AppConfig, current_run_only: bool) -> DiagnosticReport {
+    let logs_dir = paths::logs_dir();
+    let log_file = logs_dir.join("daemon.log");
+    let backup_file = logs_dir.join("daemon.log.1");
+    let (mut text, mut size) = read_tail_text(&log_file, MAX_READ_BYTES);
+    if !current_run_only && size < 4096 && backup_file.exists() {
+        let (old_text, old_size) = read_tail_text(&backup_file, 128 * 1024);
+        if !old_text.is_empty() {
+            text = format!("{old_text}\n{text}");
+            size += old_size;
+        }
+    }
+
+    let mut env_notes = Vec::new();
+    let mut extra_issues = Vec::new();
+
+    // 1. Check receive directory
+    if config.receive_dir.exists() {
+        env_notes.push(format!("接收目录正常存在：{}", config.receive_dir.display()));
+    } else {
+        extra_issues.push(DiagnosticIssue {
+            severity: Severity::Warn,
+            title: "接收文件存储目录尚不存在".into(),
+            count: 1,
+            evidence: config.receive_dir.display().to_string(),
+            cause: "自定义目录尚未创建或所在磁盘暂不可用。".into(),
+            suggestion: "点击「打开目录」或重新选择一个有效且可写的文件夹。".into(),
+        });
+    }
+
+    // 2. Check active IPv4 interfaces for proxy TUN / virtual adapters
+    if let Ok(ifaces) = hyperdrop_core::discovery::interfaces() {
+        let summary: Vec<String> = ifaces
+            .iter()
+            .map(|i| format!("{} ({})", i.name, i.address))
+            .collect();
+        env_notes.push(format!(
+            "可用局域网网卡：{}",
+            if summary.is_empty() {
+                "未检测到".into()
+            } else {
+                summary.join(", ")
+            }
+        ));
+    }
+    if let Ok(all) = if_addrs::get_if_addrs() {
+        let suspects: Vec<String> = all
+            .into_iter()
+            .filter_map(|iface| {
+                let if_addrs::IfAddr::V4(v4) = iface.addr else {
+                    return None;
+                };
+                let [a, b, ..] = v4.ip.octets();
+                let lower = iface.name.to_ascii_lowercase();
+                let is_tun = (a == 198 && (b == 18 || b == 19))
+                    || lower.contains("clash")
+                    || lower.contains("mihomo")
+                    || lower.contains("wintun")
+                    || lower.contains("sing-box")
+                    || lower.contains("singbox")
+                    || lower.contains("flclash")
+                    || lower.contains("nekoray")
+                    || lower.contains("verge")
+                    || lower == "meta"
+                    || lower.starts_with("meta ")
+                    || lower.contains("vpn");
+                is_tun.then(|| format!("{} ({})", iface.name, v4.ip))
+            })
+            .collect();
+        if !suspects.is_empty() {
+            env_notes.push(format!(
+                "已检测到代理 / 虚拟 TUN 网卡（已自动启用物理网卡 IP_UNICAST_IF 绕过）：{}",
+                suspects.join(", ")
+            ));
+        }
+    }
+
+    // 3. Windows-only checks: leftover official services + fast COM firewall audit + Explorer shell menus.
+    #[cfg(target_os = "windows")]
+    {
+        let (ctx_ok, sendto_ok) = crate::shell_menu::registration_status();
+        env_notes.push(format!(
+            "资源管理器入口：经典右键={} · 发送到={}",
+            if ctx_ok { "已注册" } else { "未注册" },
+            if sendto_ok { "已注册" } else { "未注册" }
+        ));
+        if let Some(conflicts) = detect_official_services() {
+            extra_issues.push(DiagnosticIssue {
+                severity: Severity::Error,
+                title: "检测到原版小米互联后台服务同时运行".into(),
+                count: conflicts.len(),
+                evidence: conflicts.join(", "),
+                cause: "原版服务与本独立 Rust 版同时监听/应答互传请求时可能产生端口或会话冲突。".into(),
+                suggestion: "如需完全独立运行，请在系统服务中停用或卸载原版小米互联服务后再重启本程序。".into(),
+            });
+        } else {
+            env_notes.push("原版小米互联服务冲突检查：未检测到残留运行".into());
+        }
+        if let Some(fw) = crate::firewall::inspect_windows_firewall_rules() {
+            if !fw.blocking_rules.is_empty() {
+                extra_issues.push(DiagnosticIssue {
+                    severity: Severity::Error,
+                    title: "检测到阻止 HyperDrop 入站的 Windows 防火墙规则".into(),
+                    count: fw.blocking_rules.len(),
+                    evidence: fw.blocking_rules.join(" / "),
+                    cause: "Windows 防火墙存在针对当前 hyperdrop.exe 的入站阻止规则（常见于首次安全提示时点击了取消）。阻止规则优先级高于允许规则，会导致手机/平板发文件失败。".into(),
+                    suggestion: "点击上方「一键放行防火墙（自动提权）」按钮，程序会自动清除冲突的阻止规则并补齐专用+公用网络放行规则。".into(),
+                });
+            } else if fw.is_fully_ready() {
+                env_notes.push("Windows 防火墙规则：已放行当前程序的专用与公用网络 TCP+UDP 入站".into());
+            } else if fw.has_tcp_allow && fw.has_udp_allow {
+                extra_issues.push(DiagnosticIssue {
+                    severity: Severity::Warn,
+                    title: "Windows 防火墙尚未放行「公用网络」入站".into(),
+                    count: 1,
+                    evidence: format!(
+                        "TCP公用={} · UDP公用={}",
+                        if fw.has_public_tcp_allow { "已放行" } else { "未放行" },
+                        if fw.has_public_udp_allow { "已放行" } else { "未放行" },
+                    ),
+                    cause: "已存在部分放行规则，但未覆盖「公用网络（Public）」。手机发起 5GHz P2P 临时热点（DIRECT-...）会被 Windows 归类为公用网络，缺少公用网络放行会导致入站传输超时。".into(),
+                    suggestion: "点击上方「一键放行防火墙（自动提权）」按钮，一键补齐专用与公用网络的 TCP/UDP 入站放行规则。".into(),
+                });
+            } else {
+                extra_issues.push(DiagnosticIssue {
+                    severity: Severity::Warn,
+                    title: "未检测到当前程序的完整防火墙入站放行规则".into(),
+                    count: 1,
+                    evidence: format!(
+                        "TCP={} · UDP={}",
+                        if fw.has_tcp_allow { "已放行" } else { "未放行" },
+                        if fw.has_udp_allow { "已放行" } else { "未放行" },
+                    ),
+                    cause: "若 Windows 防火墙启用且默认拒绝入站（尤其是手机 P2P 热点对应的公用网络），手机/平板向电脑发文件时入站 UDP 关联或 TCP 连接会被静默拦截。".into(),
+                    suggestion: "点击上方「一键放行防火墙（自动提权）」按钮，自动添加专用与公用网络下 LocalSubnet,192.168.49.0/24 的 TCP/UDP 入站规则（无需关闭全局防火墙）。".into(),
+                });
+            }
+        }
+    }
+
+    let analysis_slice = if current_run_only {
+        slice_current_run_log(&text)
+    } else {
+        text.as_str()
+    };
+
+    let mut report = analyze_log_text(
+        analysis_slice,
+        log_file.display().to_string(),
+        size,
+        env_notes,
+        extra_issues,
+    );
+    report.current_run_only = current_run_only;
+    report
+}
+
+#[allow(dead_code)]
+pub fn run_diagnostics(config: &AppConfig) -> DiagnosticReport {
+    run_diagnostics_with_scope(config, false)
+}
+
+#[cfg(target_os = "windows")]
+fn run_hidden_cmd(program: &str, args: &[&str]) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new(program)
+        .args(args)
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output()
+        .ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(target_os = "windows")]
+fn detect_official_services() -> Option<Vec<String>> {
+    let stdout = run_hidden_cmd("tasklist", &["/FO", "CSV", "/NH"])?;
+    let mut found = Vec::new();
+    for name in ["micont_service.exe", "MiPcContinuityService.exe", "MiPcContinuity.exe"] {
+        if stdout.to_ascii_lowercase().contains(&name.to_ascii_lowercase()) {
+            found.push(name.to_string());
+        }
+    }
+    (!found.is_empty()).then_some(found)
+}
+
+/// Synthetic preview report used by `--preview-step 4` so screenshots never leak personal logs.
+pub fn demo_report() -> DiagnosticReport {
+    let sample = "\
+2026-12-20T14:08:40Z INFO hyperdrop::daemon: mDNS instant device discovered: Xiaomi Pad (192.168.1.25:54626) via 192.168.1.10\n\
+2026-12-20T14:08:41Z INFO ui: Lyra 会话建立成功：Xiaomi Pad (192.168.1.25)\n\
+2026-12-20T14:10:22Z INFO hyperdrop_core::features::mishare: [mishare] task completed: files=1 bytes=65536\n\
+2026-12-20T14:13:08Z INFO session: [session] inbound Close full=12345 service=pcmanager:miLyraShareTransfer phase=2 reason=Some(36018)\n\
+2026-12-20T14:14:50Z INFO ui: 已同步来自对端的文本剪贴板。\n";
+    analyze_log_text(
+        sample,
+        r"C:\Users\Demo\AppData\Local\zeroye\hyperdrop\data\logs\daemon.log".into(),
+        18 * 1024,
+        vec![
+            "可用局域网网卡：以太网 (192.168.1.10)".into(),
+            "原版小米互联服务冲突检查：未检测到残留运行".into(),
+        ],
+        Vec::new(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_36018_timeouts_and_success_counts() {
+        let log = "\
+2026-12-20T14:08:40Z INFO ui: 发现设备：Pad (192.168.5.18)
+2026-12-20T14:08:40Z INFO ui: Lyra 会话建立成功：Pad (192.168.5.18)
+2026-12-20T14:10:22Z INFO mi_core::features::mishare: [mishare] task completed: files=1 bytes=65536
+2026-12-20T14:13:08Z INFO session: [session] inbound Close full=12345 service=pcmanager:miLyraShareTransfer phase=2 reason=Some(36018)
+2026-12-20T14:14:00Z ERROR ui: 接收失败：timed out waiting for phone to connect MiExpress TCP channel
+2026-12-20T14:14:50Z INFO ui: 已同步来自对端的文本剪贴板。
+";
+        let report = analyze_log_text(log, "daemon.log".into(), 1024, vec![], vec![]);
+        assert_eq!(report.overall, Severity::Error);
+        assert_eq!(report.stats.discovered_events, 1);
+        assert_eq!(report.stats.sessions_connected, 1);
+        assert_eq!(report.stats.transfers_completed, 1);
+        assert_eq!(report.stats.transfers_failed, 1);
+        assert_eq!(report.stats.code_36018_count, 1);
+        assert_eq!(report.stats.tcp_timeout_count, 1);
+        assert_eq!(report.stats.clipboard_sync_count, 1);
+        assert!(report.issues.iter().any(|i| i.title.contains("36018")));
+        assert!(report.issues.iter().any(|i| i.title.contains("入站 MiExpress")));
+    }
+
+    #[test]
+    fn redacts_usernames_and_secrets_in_feedback_report() {
+        let raw = r#"path=C:\Users\alice\AppData\Local\logs\daemon.log /home/bob/data token=secret999 {"auth":"topsecret123","serviceToken": "tokabc"} passToken=xyz"#;
+        let masked = redact_sensitive(raw);
+        assert!(!masked.contains("alice"));
+        assert!(!masked.contains("bob"));
+        assert!(!masked.contains("secret999"));
+        assert!(!masked.contains("topsecret123"));
+        assert!(!masked.contains("tokabc"));
+        assert!(!masked.contains("xyz"));
+        assert!(masked.contains(r"C:\Users\***\AppData"));
+        assert!(masked.contains("/home/***/data"));
+    }
+
+    #[test]
+    fn does_not_misread_million_byte_transfer_as_error_1000000() {
+        let log = "2026-12-20T14:10:22Z INFO mi_core::features::mishare: [mishare] task completed: files=1 bytes=1000000\n";
+        let report = analyze_log_text(log, "daemon.log".into(), 256, vec![], vec![]);
+        assert_eq!(report.overall, Severity::Ok);
+        assert_eq!(report.stats.tcp_timeout_count, 0);
+        assert_eq!(report.stats.transfers_completed, 1);
+    }
+
+    #[test]
+    fn clean_log_reports_ok_severity() {
+        let log = "2026-12-20T14:10:22Z INFO mi_core::features::mishare: [mishare] task completed: files=1 bytes=65536\n";
+        let report = analyze_log_text(log, "daemon.log".into(), 512, vec![], vec![]);
+        assert_eq!(report.overall, Severity::Ok);
+        assert!(report.issues.is_empty());
+        assert_eq!(report.overall_label(), "未发现异常");
+    }
+
+    #[test]
+    fn classifies_receive_timeout_separately_and_deduplicates_counters() {
+        let log = "\
+2026-12-22T00:31:29Z INFO hyperdrop::daemon: mDNS instant device discovered: Xiaomi 17 Pro (192.168.10.203:37742) via 192.168.10.250
+2026-12-22T00:31:29Z INFO ui: 发现设备：Xiaomi 17 Pro (192.168.10.203)
+2026-12-22T00:31:30Z INFO session: [session] session=2ded2f21 gen=1 state Networking ready -> LAN link active
+2026-12-22T00:31:30Z INFO ui: Lyra 会话建立成功：Xiaomi 17 Pro (192.168.10.203)
+2026-12-21T23:06:24Z INFO hyperdrop_core::features::mishare: [mishare] task failed: file receive cancelled
+2026-12-22T00:32:44Z INFO hyperdrop_core::features::mishare: [mishare] task failed: waiting for phone MiExpress StreamSend after accepting offer: timed out waiting for phone MiExpress message
+2026-12-22T00:32:44Z ERROR hyperdrop::daemon: MiShare receive failed (Xiaomi 17 Pro): waiting for phone MiExpress StreamSend after accepting offer: timed out waiting for phone MiExpress message
+2026-12-22T00:32:44Z INFO ui: 接收失败 (Xiaomi 17 Pro)：waiting for phone MiExpress StreamSend after accepting offer: timed out waiting for phone MiExpress message
+";
+        let report = analyze_log_text(log, "daemon.log".into(), 1024, vec![], vec![]);
+        assert_eq!(report.overall, Severity::Error);
+        assert_eq!(report.stats.discovered_events, 1);
+        assert_eq!(report.stats.sessions_connected, 1);
+        assert_eq!(report.stats.transfers_failed, 1);
+        assert_eq!(report.stats.tcp_timeout_count, 1);
+        let rx_issue = report
+            .issues
+            .iter()
+            .find(|i| i.title.contains("接收过程超时"))
+            .expect("expected receive timeout issue");
+        assert_eq!(rx_issue.count, 1);
+        assert!(
+            !report.issues.iter().any(|i| i.title.contains("发送连接超时")),
+            "receive timeout must not be misclassified as send timeout"
+        );
+    }
+
+    #[test]
+    fn detects_p2p_udp_block_and_10049_bind_race() {
+        let log = "\
+2026-12-22T14:17:00Z INFO session: [session] responded to inbound SDK port request: full=3981355958 service=pcmanager:miLyraShareTransfer port=59104, awaiting association
+2026-12-22T14:17:31Z INFO session: [session] inbound Close full=3981355958 service=pcmanager:miLyraShareTransfer phase=3 reason=Some(52011)
+2026-12-22T14:17:36Z WARN hyperdrop_core::transport::p2p_win::imp: [p2p] inbound P2P upgrade failed full=2374242052: attach secondary P2P physical link: (os error 10049)
+";
+        let report = analyze_log_text(log, "daemon.log".into(), 512, vec![], vec![]);
+        assert_eq!(report.overall, Severity::Error);
+        assert!(report.issues.iter().any(|i| i.title.contains("入站 UDP")));
+        assert!(report.issues.iter().any(|i| i.title.contains("10049")));
+    }
+
+    #[test]
+    fn does_not_flag_udp_block_after_sdk_channel_claimed() {
+        let log = "\
+2026-12-22T00:31:44Z INFO session: [session] responded to inbound SDK port request: full=1084769183 service=pcmanager:miLyraShareTransfer port=54747, awaiting association
+2026-12-22T00:31:44Z INFO hyperdrop_core::features::mishare::receive: [mishare receive] session=2ded2f21 claimed incoming SDK channel: service=pcmanager:miLyraShareTransfer link=direct channel=294368960
+2026-12-22T00:31:48Z INFO session: [session] inbound Close full=1084769183 service=pcmanager:miLyraShareTransfer phase=3 reason=Some(52011)
+";
+        let report = analyze_log_text(log, "daemon.log".into(), 512, vec![], vec![]);
+        assert_eq!(report.overall, Severity::Ok);
+        assert!(!report.issues.iter().any(|i| i.title.contains("入站 UDP")));
+    }
+
+    #[test]
+    fn slices_log_to_latest_run_only() {
+        let log = "\
+2026-12-22T00:31:03Z INFO ui: 独立纯 Rust 协议后台服务已启动（多设备同时在线 + 代理直连绕过）。
+2026-12-22T00:31:08Z ERROR ui: 接收失败：timed out waiting for phone to connect MiExpress TCP channel
+2026-12-26T23:47:18Z INFO ui: 独立纯 Rust 协议后台服务已启动（多设备同时在线 + 代理直连绕过）。
+2026-12-26T23:47:40Z INFO hyperdrop_core::features::mishare: [mishare] task completed: files=1 bytes=83430423
+";
+        let current = slice_current_run_log(log);
+        let report = analyze_log_text(current, "daemon.log".into(), 512, vec![], vec![]);
+        assert_eq!(report.overall, Severity::Ok);
+        assert_eq!(report.stats.transfers_completed, 1);
+        assert_eq!(report.stats.tcp_timeout_count, 0);
+    }
+
+    #[test]
+    fn redacts_public_and_cgnat_ipv4_while_preserving_lan_and_tun() {
+        let raw = "lan=192.168.10.250 p2p=192.168.49.1 tun=198.18.0.1 wan=203.0.113.42 cgnat=100.64.12.34 v1.2.3.4";
+        let masked = redact_sensitive(raw);
+        assert!(masked.contains("192.168.10.250"));
+        assert!(masked.contains("192.168.49.1"));
+        assert!(masked.contains("198.18.0.1"));
+        assert!(!masked.contains("203.0.113.42"));
+        assert!(!masked.contains("100.64.12.34"));
+        assert!(masked.contains("v1.2.3.4"));
+    }
+}
