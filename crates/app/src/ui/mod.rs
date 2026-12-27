@@ -150,6 +150,7 @@ pub struct HyperDropApp {
     pub(crate) send_result_overlay: Option<(bool, String)>,
     pub(crate) inline_notice: Option<String>,
     pub(crate) transfer: Option<TransferSnapshot>,
+    pub(crate) update: crate::updater::UpdateSnapshot,
     pub(crate) logs: VecDeque<String>,
     pub(crate) logs_text_cache: SharedString,
     pub(crate) daemon: Option<DaemonHandle>,
@@ -358,6 +359,26 @@ impl HyperDropApp {
         let logs_dir = hyperdrop_core::paths::logs_dir();
         let data_dir = hyperdrop_core::paths::data_dir();
 
+        let initial_update = if preview_mode {
+            crate::updater::UpdateSnapshot {
+                last_checked_secs: Some(
+                    crate::updater::now_unix_secs().saturating_sub(6 * 3600),
+                ),
+                ..Default::default()
+            }
+        } else {
+            let staged = std::env::current_exe().ok().and_then(|exe| {
+                crate::updater::load_valid_staged_update(
+                    crate::updater::current_version(),
+                    &exe,
+                )
+            });
+            crate::updater::UpdateSnapshot::initial(
+                config.last_update_check_secs,
+                staged.as_ref(),
+            )
+        };
+
         let mut app = Self {
             is_send_window,
             page: initial_page,
@@ -381,6 +402,7 @@ impl HyperDropApp {
             send_result_overlay: None,
             inline_notice: None,
             transfer: None,
+            update: initial_update,
             logs: VecDeque::new(),
             logs_text_cache: SharedString::default(),
             daemon,
@@ -636,6 +658,13 @@ impl HyperDropApp {
                     clear_task.detach();
                 }
                 self.transfer = tr;
+            }
+            DaemonEvent::UpdateStateChanged(upd) => {
+                if let Some(ts) = upd.last_checked_secs {
+                    self.config.last_update_check_secs =
+                        self.config.last_update_check_secs.max(Some(ts));
+                }
+                self.update = upd;
             }
             DaemonEvent::ClipboardToast { .. } => {}
             DaemonEvent::Log(l) => {
@@ -1160,6 +1189,71 @@ impl HyperDropApp {
         cx.notify();
     }
 
+    pub(crate) fn has_pending_update(&self) -> bool {
+        matches!(
+            self.update.phase,
+            crate::updater::UpdatePhase::Available | crate::updater::UpdatePhase::ReadyToInstall
+        )
+    }
+
+    pub(crate) fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.update.phase,
+            crate::updater::UpdatePhase::Checking
+                | crate::updater::UpdatePhase::Downloading
+                | crate::updater::UpdatePhase::Applying
+        ) {
+            return;
+        }
+        if self.preview_mode {
+            let now = crate::updater::now_unix_secs();
+            self.update.last_checked_secs = Some(now);
+            self.config.last_update_check_secs = Some(now);
+            self.update.phase = crate::updater::UpdatePhase::UpToDate;
+            self.update.error = None;
+            cx.notify();
+            return;
+        }
+        self.update.phase = crate::updater::UpdatePhase::Checking;
+        self.update.error = None;
+        self.send_cmd(DaemonCommand::CheckForUpdates);
+        cx.notify();
+    }
+
+    pub(crate) fn download_update(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.update.phase,
+            crate::updater::UpdatePhase::Downloading | crate::updater::UpdatePhase::Applying
+        ) {
+            return;
+        }
+        if self.preview_mode {
+            self.update.phase = crate::updater::UpdatePhase::ReadyToInstall;
+            self.update.staged_ready = true;
+            cx.notify();
+            return;
+        }
+        self.update.phase = crate::updater::UpdatePhase::Downloading;
+        self.update.error = None;
+        self.send_cmd(DaemonCommand::DownloadUpdate);
+        cx.notify();
+    }
+
+    pub(crate) fn install_update(&mut self, cx: &mut Context<Self>) {
+        if self.update.phase == crate::updater::UpdatePhase::Applying {
+            return;
+        }
+        if self.preview_mode {
+            self.update.phase = crate::updater::UpdatePhase::Applying;
+            cx.notify();
+            return;
+        }
+        self.update.phase = crate::updater::UpdatePhase::Applying;
+        self.update.error = None;
+        self.send_cmd(DaemonCommand::InstallUpdate);
+        cx.notify();
+    }
+
     pub(crate) fn run_diagnostics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.diag_copied = false;
         if self.preview_mode {
@@ -1593,6 +1687,23 @@ impl HyperDropApp {
                             pal.text_primary
                         })
                         .child(label),
+                );
+            }
+
+            if page == NavPage::About && self.has_pending_update() {
+                item = item.child(
+                    div()
+                        .absolute()
+                        .right(px(if expanded { 10.0 } else { 7.0 }))
+                        .top(px(if expanded { 14.0 } else { 7.0 }))
+                        .h(px(7.0))
+                        .w(px(7.0))
+                        .rounded_full()
+                        .bg(if self.update.staged_ready {
+                            pal.green
+                        } else {
+                            pal.accent
+                        }),
                 );
             }
 

@@ -49,6 +49,9 @@ pub enum DaemonCommand {
     UpdateConfig(AppConfig),
     UpdateWindowPos { is_send: bool, pos: [f32; 2] },
     ClearHistory,
+    CheckForUpdates,
+    DownloadUpdate,
+    InstallUpdate,
     StartService,
     Shutdown,
 }
@@ -89,6 +92,7 @@ pub enum DaemonEvent {
     AppendSendFiles(Vec<PathBuf>),
     SessionState(String),
     TransferUpdated(Option<TransferSnapshot>),
+    UpdateStateChanged(crate::updater::UpdateSnapshot),
     ClipboardToast {
         direction: String,
         preview: String,
@@ -258,7 +262,23 @@ where
 
                 let cfg = Arc::new(Mutex::new(initial_config.clone()));
                 let history = Arc::new(Mutex::new(TransferHistory::load()));
+                let initial_staged = std::env::current_exe().ok().and_then(|exe| {
+                    crate::updater::load_valid_staged_update(
+                        crate::updater::current_version(),
+                        &exe,
+                    )
+                });
+                let update_state = Arc::new(Mutex::new(crate::updater::UpdateSnapshot::initial(
+                    initial_config.last_update_check_secs,
+                    initial_staged.as_ref(),
+                )));
+                let latest_release: Arc<Mutex<Option<crate::updater::ReleaseInfo>>> =
+                    Arc::new(Mutex::new(None));
+                let update_busy = Arc::new(AtomicBool::new(false));
                 emit(DaemonEvent::ConfigUpdated(initial_config));
+                emit(DaemonEvent::UpdateStateChanged(
+                    lock_unpoisoned(&update_state).clone(),
+                ));
                 emit(DaemonEvent::HistoryUpdated(
                     lock_unpoisoned(&history).records.clone(),
                 ));
@@ -292,6 +312,11 @@ where
                 net_check_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut reconnect_tick = tokio::time::interval(Duration::from_secs(2));
                 reconnect_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut update_tick = tokio::time::interval_at(
+                    tokio::time::Instant::now() + Duration::from_secs(12),
+                    Duration::from_secs(3600),
+                );
+                update_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
                 // Load saved account if present.
                 match store.load_active().await {
@@ -715,6 +740,27 @@ where
                                 for ep in unique.into_values() {
                                     schedule_connect(ep, acc, &cfg, &sessions, &mut connecting, &connect_backoff, &connect_done_tx, false);
                                 }
+                            }
+                        }
+                        _ = update_tick.tick() => {
+                            let (auto_chk, last_checked) = {
+                                let g = lock_unpoisoned(&cfg);
+                                (g.auto_check_updates, g.last_update_check_secs)
+                            };
+                            if auto_chk
+                                && crate::updater::is_daily_check_due(
+                                    last_checked,
+                                    crate::updater::now_unix_secs(),
+                                )
+                            {
+                                spawn_update_check(
+                                    cfg.clone(),
+                                    update_state.clone(),
+                                    latest_release.clone(),
+                                    update_busy.clone(),
+                                    emit.clone(),
+                                    false,
+                                );
                             }
                         }
                         Some(cmd) = cmd_rx.recv() => {
@@ -1450,18 +1496,27 @@ where
                                     emit(DaemonEvent::TransferUpdated(None));
                                 }
                                 DaemonCommand::UpdateConfig(mut new_cfg) => {
-                                    let (autostart_changed, shell_changed, high_speed_changed, name_changed) = {
+                                    let (
+                                        autostart_changed,
+                                        shell_changed,
+                                        high_speed_changed,
+                                        name_changed,
+                                        auto_download_enabled_now,
+                                    ) = {
                                         let mut g = lock_unpoisoned(&cfg);
                                         let a = g.auto_start != new_cfg.auto_start;
                                         let s = g.show_shell_menu != new_cfg.show_shell_menu;
                                         let hs = g.high_speed_transfer != new_cfg.high_speed_transfer;
                                         let nm = g.device_name != new_cfg.device_name;
-                                        // Preserve latest window positions owned by UpdateWindowPos so
-                                        // concurrent Main and SendFiles processes never clobber each other.
+                                        let ad_now = !g.auto_download_updates && new_cfg.auto_download_updates;
+                                        // Preserve latest window positions & update check timestamp owned by
+                                        // daemon so concurrent GUI edits never clobber them.
                                         new_cfg.settings_window_pos = g.settings_window_pos.or(new_cfg.settings_window_pos);
                                         new_cfg.send_window_pos = g.send_window_pos.or(new_cfg.send_window_pos);
+                                        new_cfg.last_update_check_secs =
+                                            g.last_update_check_secs.max(new_cfg.last_update_check_secs);
                                         *g = new_cfg.clone();
-                                        (a, s, hs, nm)
+                                        (a, s, hs, nm, ad_now)
                                     };
                                     let saved_name = new_cfg.device_name.clone();
                                     let saved_hs = new_cfg.high_speed_transfer;
@@ -1475,6 +1530,17 @@ where
                                             let _ = crate::shell_menu::set_enabled(new_cfg.show_shell_menu);
                                         }
                                     });
+                                    if auto_download_enabled_now
+                                        && lock_unpoisoned(&update_state).phase
+                                            == crate::updater::UpdatePhase::Available
+                                    {
+                                        spawn_update_download(
+                                            update_state.clone(),
+                                            latest_release.clone(),
+                                            update_busy.clone(),
+                                            emit.clone(),
+                                        );
+                                    }
                                     if name_changed
                                         && let Some((_, acc)) = &active_account
                                     {
@@ -1570,6 +1636,90 @@ where
                                     });
                                     emit(DaemonEvent::Log("已清空传输历史记录。".into()));
                                 }
+                                DaemonCommand::CheckForUpdates => {
+                                    spawn_update_check(
+                                        cfg.clone(),
+                                        update_state.clone(),
+                                        latest_release.clone(),
+                                        update_busy.clone(),
+                                        emit.clone(),
+                                        true,
+                                    );
+                                }
+                                DaemonCommand::DownloadUpdate => {
+                                    spawn_update_download(
+                                        update_state.clone(),
+                                        latest_release.clone(),
+                                        update_busy.clone(),
+                                        emit.clone(),
+                                    );
+                                }
+                                DaemonCommand::InstallUpdate => {
+                                    let staged = std::env::current_exe().ok().and_then(|exe| {
+                                        crate::updater::load_valid_staged_update(
+                                            crate::updater::current_version(),
+                                            &exe,
+                                        )
+                                    });
+                                    let Some(staged) = staged else {
+                                        let mut snap = lock_unpoisoned(&update_state);
+                                        snap.phase = crate::updater::UpdatePhase::Failed;
+                                        snap.staged_ready = false;
+                                        snap.error = Some("未找到已校验的更新文件，请重新检查更新".into());
+                                        emit(DaemonEvent::UpdateStateChanged(snap.clone()));
+                                        continue;
+                                    };
+                                    {
+                                        let mut snap = lock_unpoisoned(&update_state);
+                                        snap.phase = crate::updater::UpdatePhase::Applying;
+                                        snap.error = None;
+                                        emit(DaemonEvent::UpdateStateChanged(snap.clone()));
+                                    }
+                                    match crate::updater::spawn_apply_update_helper(&staged, &[]) {
+                                        Ok(()) => {
+                                            emit(DaemonEvent::Log(format!(
+                                                "正在重启并安装 HyperDrop v{}…",
+                                                staged.version
+                                            )));
+                                            crate::ipc::remove_endpoint();
+                                            emit(DaemonEvent::Quit);
+                                            crate::tray::request_daemon_tray_exit();
+                                            if let Some(h) = qr_abort.take() { h.abort(); }
+                                            for h in std::mem::take(&mut *lock_unpoisoned(&active_sends)) {
+                                                h.cancelled.store(true, Ordering::Release);
+                                                let _ = h.cancel_tx.send(true);
+                                                if let Some(task) = lock_unpoisoned(&h.active_task).clone() {
+                                                    task.cancel();
+                                                }
+                                            }
+                                            for h in std::mem::take(&mut *lock_unpoisoned(&active_receives)) {
+                                                h.cancelled.store(true, Ordering::Release);
+                                                h.task.cancel();
+                                            }
+                                            let keys: Vec<PeerKey> = sessions.keys().copied().collect();
+                                            for key in keys {
+                                                if let Some(peer) = sessions.remove(&key) {
+                                                    let s = peer.abort_workers();
+                                                    let _ = s.close().await;
+                                                }
+                                            }
+                                            lock_unpoisoned(&cb_state.peers).clear();
+                                            let _ = tokio::task::spawn_blocking(
+                                                hyperdrop_core::transport::p2p_win::flush_parked_p2p_guard,
+                                            )
+                                            .await;
+                                            break;
+                                        }
+                                        Err(err) => {
+                                            let mut snap = lock_unpoisoned(&update_state);
+                                            snap.phase = crate::updater::UpdatePhase::ReadyToInstall;
+                                            snap.staged_ready = true;
+                                            snap.error = Some(format!("{err:#}"));
+                                            emit(DaemonEvent::UpdateStateChanged(snap.clone()));
+                                            emit(DaemonEvent::Log(format!("启动更新安装失败：{err:#}")));
+                                        }
+                                    }
+                                }
                                 DaemonCommand::StartService => {
                                     if !service_running {
                                         service_running = true;
@@ -1628,6 +1778,218 @@ where
         tx: cmd_tx,
         rx: evt_rx,
         is_remote_ipc: false,
+    }
+}
+
+struct AtomicFlagGuard(Arc<AtomicBool>);
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn spawn_update_check<F>(
+    cfg: Arc<Mutex<AppConfig>>,
+    update_state: Arc<Mutex<crate::updater::UpdateSnapshot>>,
+    latest_release: Arc<Mutex<Option<crate::updater::ReleaseInfo>>>,
+    update_busy: Arc<AtomicBool>,
+    emit: F,
+    manual: bool,
+) where
+    F: Fn(DaemonEvent) + Send + Sync + Clone + 'static,
+{
+    if update_busy.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    tokio::spawn(async move {
+        let _guard = AtomicFlagGuard(update_busy);
+        let prev_snapshot = lock_unpoisoned(&update_state).clone();
+        {
+            let mut snap = lock_unpoisoned(&update_state);
+            snap.phase = crate::updater::UpdatePhase::Checking;
+            snap.error = None;
+            emit(DaemonEvent::UpdateStateChanged(snap.clone()));
+        }
+
+        let current_ver = crate::updater::current_version();
+        match crate::updater::check_latest_release(current_ver).await {
+            Ok(maybe_release) => {
+                let now = crate::updater::now_unix_secs();
+                let (saved_cfg, auto_download) = {
+                    let mut g = lock_unpoisoned(&cfg);
+                    g.last_update_check_secs = Some(now);
+                    (g.clone(), g.auto_download_updates)
+                };
+                emit(DaemonEvent::ConfigUpdated(saved_cfg.clone()));
+                tokio::task::spawn_blocking(move || {
+                    let _ = saved_cfg.save();
+                });
+
+                let Some(info) = maybe_release else {
+                    *lock_unpoisoned(&latest_release) = None;
+                    let mut snap = lock_unpoisoned(&update_state);
+                    snap.phase = crate::updater::UpdatePhase::UpToDate;
+                    snap.latest_version = None;
+                    snap.release_url = None;
+                    snap.release_notes = None;
+                    snap.download_url = None;
+                    snap.expected_sha256 = None;
+                    snap.downloaded_bytes = 0;
+                    snap.total_bytes = 0;
+                    snap.last_checked_secs = Some(now);
+                    snap.error = None;
+                    snap.staged_ready = false;
+                    emit(DaemonEvent::UpdateStateChanged(snap.clone()));
+                    if manual {
+                        emit(DaemonEvent::Log(format!(
+                            "当前已是最新版本（HyperDrop v{current_ver}）。"
+                        )));
+                    }
+                    return;
+                };
+
+                // If this exact version is already downloaded & SHA-256 verified, mark ready directly.
+                if let Ok(exe) = std::env::current_exe()
+                    && let Some(staged) =
+                        crate::updater::load_valid_staged_update(current_ver, &exe)
+                    && staged.version == info.version
+                {
+                    let mut snap = lock_unpoisoned(&update_state);
+                    snap.phase = crate::updater::UpdatePhase::ReadyToInstall;
+                    snap.latest_version = Some(staged.version.clone());
+                    snap.release_url = Some(staged.release_url.clone());
+                    snap.release_notes =
+                        (!staged.release_notes.is_empty()).then(|| staged.release_notes.clone());
+                    snap.expected_sha256 = Some(staged.sha256.clone());
+                    snap.last_checked_secs = Some(now);
+                    snap.error = None;
+                    snap.staged_ready = true;
+                    emit(DaemonEvent::UpdateStateChanged(snap.clone()));
+                    return;
+                }
+
+                *lock_unpoisoned(&latest_release) = Some(info.clone());
+                {
+                    let mut snap = lock_unpoisoned(&update_state);
+                    snap.phase = crate::updater::UpdatePhase::Available;
+                    snap.latest_version = Some(info.version.clone());
+                    snap.release_url = Some(info.release_url.clone());
+                    snap.release_notes = (!info.notes.is_empty()).then(|| info.notes.clone());
+                    snap.download_url = Some(info.download_url.clone());
+                    snap.expected_sha256 = Some(info.expected_sha256.clone());
+                    snap.downloaded_bytes = 0;
+                    snap.total_bytes = info.asset_size;
+                    snap.last_checked_secs = Some(now);
+                    snap.error = None;
+                    snap.staged_ready = false;
+                    emit(DaemonEvent::UpdateStateChanged(snap.clone()));
+                }
+                emit(DaemonEvent::Log(format!(
+                    "发现新版本 HyperDrop v{}。",
+                    info.version
+                )));
+
+                if auto_download {
+                    run_update_download_inner(info, &update_state, &emit).await;
+                }
+            }
+            Err(err) => {
+                if manual {
+                    let mut snap = lock_unpoisoned(&update_state);
+                    snap.phase = crate::updater::UpdatePhase::Failed;
+                    snap.error = Some(format!("{err:#}"));
+                    emit(DaemonEvent::UpdateStateChanged(snap.clone()));
+                    emit(DaemonEvent::Log(format!("检查更新失败：{err:#}")));
+                } else {
+                    tracing::debug!("[updater] background daily check skipped/failed: {err:#}");
+                    let mut snap = lock_unpoisoned(&update_state);
+                    *snap = prev_snapshot;
+                    emit(DaemonEvent::UpdateStateChanged(snap.clone()));
+                }
+            }
+        }
+    });
+}
+
+fn spawn_update_download<F>(
+    update_state: Arc<Mutex<crate::updater::UpdateSnapshot>>,
+    latest_release: Arc<Mutex<Option<crate::updater::ReleaseInfo>>>,
+    update_busy: Arc<AtomicBool>,
+    emit: F,
+) where
+    F: Fn(DaemonEvent) + Send + Sync + Clone + 'static,
+{
+    let Some(info) = lock_unpoisoned(&latest_release).clone() else {
+        return;
+    };
+    if update_busy.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    tokio::spawn(async move {
+        let _guard = AtomicFlagGuard(update_busy);
+        run_update_download_inner(info, &update_state, &emit).await;
+    });
+}
+
+async fn run_update_download_inner<F>(
+    info: crate::updater::ReleaseInfo,
+    update_state: &Arc<Mutex<crate::updater::UpdateSnapshot>>,
+    emit: &F,
+) where
+    F: Fn(DaemonEvent) + Send + Sync + Clone + 'static,
+{
+    let Ok(target_exe) = std::env::current_exe() else {
+        let mut snap = lock_unpoisoned(update_state);
+        snap.phase = crate::updater::UpdatePhase::Failed;
+        snap.error = Some("无法获取当前程序路径".into());
+        emit(DaemonEvent::UpdateStateChanged(snap.clone()));
+        return;
+    };
+
+    {
+        let mut snap = lock_unpoisoned(update_state);
+        snap.phase = crate::updater::UpdatePhase::Downloading;
+        snap.downloaded_bytes = 0;
+        snap.total_bytes = info.asset_size;
+        snap.error = None;
+        emit(DaemonEvent::UpdateStateChanged(snap.clone()));
+    }
+    emit(DaemonEvent::Log(format!(
+        "正在后台下载 HyperDrop v{}…",
+        info.version
+    )));
+
+    let state_prog = update_state.clone();
+    let emit_prog = emit.clone();
+    match crate::updater::download_and_stage_update(&info, &target_exe, move |done, total| {
+        let mut snap = lock_unpoisoned(&state_prog);
+        snap.phase = crate::updater::UpdatePhase::Downloading;
+        snap.downloaded_bytes = done;
+        snap.total_bytes = total;
+        emit_prog(DaemonEvent::UpdateStateChanged(snap.clone()));
+    })
+    .await
+    {
+        Ok(staged) => {
+            let mut snap = lock_unpoisoned(update_state);
+            snap.phase = crate::updater::UpdatePhase::ReadyToInstall;
+            snap.latest_version = Some(staged.version.clone());
+            snap.downloaded_bytes = snap.total_bytes;
+            snap.error = None;
+            snap.staged_ready = true;
+            emit(DaemonEvent::UpdateStateChanged(snap.clone()));
+            emit(DaemonEvent::Log(format!(
+                "HyperDrop v{} 已下载并完成 SHA-256 校验，将在下次打开时生效（也可立即重启更新）。",
+                staged.version
+            )));
+        }
+        Err(err) => {
+            let mut snap = lock_unpoisoned(update_state);
+            snap.phase = crate::updater::UpdatePhase::Failed;
+            snap.error = Some(format!("{err:#}"));
+            emit(DaemonEvent::UpdateStateChanged(snap.clone()));
+            emit(DaemonEvent::Log(format!("下载更新失败：{err:#}")));
+        }
     }
 }
 

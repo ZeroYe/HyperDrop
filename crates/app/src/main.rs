@@ -13,6 +13,7 @@ mod shell_menu;
 mod single_instance;
 mod tray;
 mod ui;
+mod updater;
 mod win32_window;
 
 use anyhow::Result;
@@ -46,6 +47,30 @@ struct Cli {
     #[arg(long, hide = true)]
     configure_firewall_err: Option<PathBuf>,
 
+    /// Internal self-update helper: replace target executable with verified staged binary and relaunch.
+    #[arg(long, hide = true)]
+    apply_update: bool,
+
+    /// Internal staged source binary path for `--apply-update`.
+    #[arg(long, hide = true)]
+    update_source: Option<PathBuf>,
+
+    /// Internal installed target binary path for `--apply-update`.
+    #[arg(long, hide = true)]
+    update_target: Option<PathBuf>,
+
+    /// Internal expected SHA-256 hex digest for `--apply-update`.
+    #[arg(long, hide = true)]
+    update_sha256: Option<String>,
+
+    /// Internal parent PID to wait for before swapping executable in `--apply-update`.
+    #[arg(long, hide = true)]
+    update_wait_pid: Option<u32>,
+
+    /// Internal repeated argument list passed to the relaunched binary after `--apply-update`.
+    #[arg(long, hide = true)]
+    update_relaunch_arg: Vec<String>,
+
     /// Open the main window directly on a page: home, settings, transfer, account, history, diagnostics, about.
     #[arg(long)]
     page: Option<String>,
@@ -74,6 +99,24 @@ struct Cli {
 fn main() -> Result<()> {
     win32_window::enable_dpi_awareness();
     let cli = Cli::parse();
+    if cli.apply_update {
+        let code = match (cli.update_source, cli.update_target, cli.update_sha256) {
+            (Some(src), Some(dst), Some(sha)) => {
+                match updater::run_apply_update_helper(
+                    &src,
+                    &dst,
+                    &sha,
+                    cli.update_wait_pid,
+                    &cli.update_relaunch_arg,
+                ) {
+                    Ok(()) => 0,
+                    Err(_) => 1,
+                }
+            }
+            _ => 1,
+        };
+        std::process::exit(code);
+    }
     if cli.configure_firewall {
         match firewall::apply_firewall_rules_elevated() {
             Ok(removed_blocks) => {
@@ -100,6 +143,20 @@ fn main() -> Result<()> {
         win32_window::attach_parent_console();
     }
     hyperdrop_core::common::logging::init_logging("info");
+    updater::cleanup_after_update(updater::current_version());
+
+    // Apply any verified staged update transparently on fresh startup (when no daemon is active).
+    if cli.preview_step.is_none()
+        && !cli.status
+        && cli.send.is_empty()
+        && !ipc::is_daemon_alive()
+    {
+        let relaunch_args: Vec<String> = std::env::args().skip(1).collect();
+        if updater::try_apply_staged_update_on_startup(&relaunch_args) {
+            return Ok(());
+        }
+    }
+
     let config = AppConfig::load();
 
     if cli.status {
@@ -214,6 +271,7 @@ fn main() -> Result<()> {
                 files: vec![PathBuf::from("季度产品方案.pdf")],
                 mode: SendUiMode::ContextMenu,
             },
+            7 => WindowKind::Main(NavPage::About),
             _ => WindowKind::Main(NavPage::Home),
         };
         return ui::run_gui(config, kind, Some(step), None);
@@ -304,6 +362,9 @@ fn run_daemon_host(config: AppConfig) {
                             thumb_path: thumb_path.clone(),
                         },
                     ));
+                }
+                DaemonEvent::Quit => {
+                    tray::request_daemon_tray_exit();
                 }
                 _ => {}
             }

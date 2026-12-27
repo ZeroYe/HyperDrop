@@ -5,9 +5,7 @@
 
 use crate::icon;
 use anyhow::Result;
-use std::sync::{Arc, Mutex, Once, mpsc};
-#[cfg(target_os = "windows")]
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, Once, atomic::Ordering, mpsc};
 use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem},
@@ -221,6 +219,14 @@ impl AppTray {
 }
 
 /// Convenience helper for daemon mode using a Win32 message loop (0% idle CPU).
+static TRAY_EXIT_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn request_daemon_tray_exit() {
+    TRAY_EXIT_REQUESTED.store(true, Ordering::Release);
+    wake_daemon_tray_loop();
+}
+
 #[cfg(target_os = "windows")]
 mod win_loop {
     use super::*;
@@ -282,6 +288,7 @@ mod win_loop {
 
         let tid = unsafe { GetCurrentThreadId() };
         TRAY_LOOP_TID.store(tid, Ordering::Release);
+        TRAY_EXIT_REQUESTED.store(false, Ordering::Release);
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || unsafe {
             let _ = PostThreadMessageW(tid, WM_APP_TRAY, 0, 0);
         });
@@ -296,6 +303,9 @@ mod win_loop {
 
         let mut msg = Msg::default();
         loop {
+            if TRAY_EXIT_REQUESTED.load(Ordering::Acquire) {
+                return;
+            }
             while let Ok(next) = state_rx.try_recv() {
                 cur = next;
                 if let Some(t) = &tray {
@@ -320,6 +330,9 @@ mod win_loop {
                     }
                 }
             }
+            if TRAY_EXIT_REQUESTED.load(Ordering::Acquire) {
+                return;
+            }
             unsafe {
                 let _ = MsgWaitForMultipleObjectsEx(0, core::ptr::null(), 500, QS_ALLINPUT, 0);
             }
@@ -339,10 +352,14 @@ pub fn run_daemon_tray_loop(
     state_rx: mpsc::Receiver<TrayState>,
     mut on_action: impl FnMut(TrayAction) + Send + 'static,
 ) {
+    TRAY_EXIT_REQUESTED.store(false, Ordering::Release);
     let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
     let mut cur = initial;
     let mut tray: Option<AppTray> = AppTray::new(wake.clone(), cur).ok();
     loop {
+        if TRAY_EXIT_REQUESTED.load(Ordering::Acquire) {
+            return;
+        }
         while let Ok(next) = state_rx.try_recv() {
             cur = next;
             if let Some(t) = &tray {
@@ -359,6 +376,9 @@ pub fn run_daemon_tray_loop(
                     return;
                 }
             }
+        }
+        if TRAY_EXIT_REQUESTED.load(Ordering::Acquire) {
+            return;
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }

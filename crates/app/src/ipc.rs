@@ -58,8 +58,17 @@ pub fn remove_endpoint() {
     let _ = std::fs::remove_file(ipc_file());
 }
 
+/// Fast non-intrusive probe to check if a background `--daemon` host is currently alive.
+pub fn is_daemon_alive() -> bool {
+    let Some(ep) = load_endpoint() else {
+        return false;
+    };
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, ep.port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
+}
+
 /// Shared state kept by the daemon so newly opened Main / Send windows receive
-/// immediate account, devices, history, config, and log context on frame 1.
+/// immediate account, devices, history, config, update, and log context on frame 1.
 #[derive(Default)]
 pub struct DaemonSnapshot {
     pub account: Option<hyperdrop_core::AccountRecord>,
@@ -70,6 +79,7 @@ pub struct DaemonSnapshot {
     pub pending_send_files: Vec<PathBuf>,
     pub session_state: String,
     pub transfer: Option<crate::daemon::TransferSnapshot>,
+    pub update: Option<crate::updater::UpdateSnapshot>,
     pub logs: std::collections::VecDeque<String>,
 }
 
@@ -85,6 +95,7 @@ impl DaemonSnapshot {
             DaemonEvent::TransferUpdated(t) => {
                 self.transfer = t.clone().filter(|s| !s.done);
             }
+            DaemonEvent::UpdateStateChanged(u) => self.update = Some(u.clone()),
             DaemonEvent::Log(l) => {
                 self.logs.push_back(l.clone());
                 while self.logs.len() > 120 {
@@ -110,6 +121,9 @@ impl DaemonSnapshot {
         }
         if let Some(tr) = &self.transfer {
             out.push(DaemonEvent::TransferUpdated(Some(tr.clone())));
+        }
+        if let Some(upd) = &self.update {
+            out.push(DaemonEvent::UpdateStateChanged(upd.clone()));
         }
         for l in &self.logs {
             out.push(DaemonEvent::Log(l.clone()));

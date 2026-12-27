@@ -398,6 +398,8 @@ fn render_general(
                         })),
                 )),
         )
+        .child(section_title("更新", pal))
+        .child(render_update_card(app, pal, "gen", cx))
 }
 
 fn render_transfer(
@@ -1600,7 +1602,7 @@ fn render_diagnostics(
 fn render_about(
     app: &HyperDropApp,
     pal: Palette,
-    _cx: &mut Context<HyperDropApp>,
+    cx: &mut Context<HyperDropApp>,
 ) -> impl IntoElement {
     let data_dir = app.data_dir.clone();
     let logs_dir = app.logs_dir.clone();
@@ -1668,6 +1670,8 @@ fn render_about(
                     ),
             ),
         )
+        .child(section_title("更新", pal))
+        .child(render_update_card(app, pal, "about", cx))
         .child(section_title("快捷目录与链接", pal))
         .child(
             setting_card(pal)
@@ -1710,6 +1714,431 @@ fn render_about(
                         }),
                 )),
         )
+}
+
+fn format_last_checked_suffix(ts: Option<u64>) -> String {
+    match ts {
+        Some(secs) => {
+            let rel = theme::format_relative_time(secs);
+            if rel == "刚刚" {
+                "上次检查于刚刚".into()
+            } else {
+                format!("上次检查于 {rel}")
+            }
+        }
+        None => "尚未检查".into(),
+    }
+}
+
+fn render_update_card(
+    app: &HyperDropApp,
+    pal: Palette,
+    id_prefix: &'static str,
+    cx: &mut Context<HyperDropApp>,
+) -> impl IntoElement {
+    use crate::updater::{RELEASES_PAGE_URL, UpdatePhase};
+
+    let upd = &app.update;
+    let ver = &upd.current_version;
+    let last_checked = upd.last_checked_secs.or(app.config.last_update_check_secs);
+    let latest_ver = upd.latest_version.as_deref().unwrap_or("");
+    let release_url = upd
+        .release_url
+        .clone()
+        .unwrap_or_else(|| RELEASES_PAGE_URL.to_string());
+
+    let dl_ratio = if upd.total_bytes > 0 {
+        (upd.downloaded_bytes as f32 / upd.total_bytes as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dl_pct = (dl_ratio * 100.0).round() as u32;
+
+    let (subtitle, subtitle_color) = match upd.phase {
+        UpdatePhase::Idle => (
+            format!("HyperDrop {ver} · {}", format_last_checked_suffix(last_checked)),
+            pal.text_muted,
+        ),
+        UpdatePhase::Checking => (
+            format!("HyperDrop {ver} · 正在检查更新…"),
+            pal.accent,
+        ),
+        UpdatePhase::UpToDate => (
+            format!(
+                "HyperDrop {ver} · 已是最新版本 · {}",
+                format_last_checked_suffix(last_checked)
+            ),
+            pal.text_muted,
+        ),
+        UpdatePhase::Available => (
+            format!("HyperDrop {ver} · 发现新版本 v{latest_ver}"),
+            pal.accent,
+        ),
+        UpdatePhase::Downloading => {
+            let progress_text = if upd.total_bytes > 0 {
+                format!(
+                    "正在下载 v{latest_ver}（{} / {} · {dl_pct}%）",
+                    format_bytes(upd.downloaded_bytes),
+                    format_bytes(upd.total_bytes)
+                )
+            } else {
+                format!("正在下载 v{latest_ver}…")
+            };
+            (format!("HyperDrop {ver} · {progress_text}"), pal.accent)
+        }
+        UpdatePhase::ReadyToInstall => (
+            format!("HyperDrop {ver} · 新版本 v{latest_ver} 已就绪，下次打开生效"),
+            pal.green_text,
+        ),
+        UpdatePhase::Applying => (
+            format!("HyperDrop {ver} · 正在重启并安装更新…"),
+            pal.accent,
+        ),
+        UpdatePhase::Failed => (
+            format!(
+                "HyperDrop {ver} · 更新失败 · {}",
+                format_last_checked_suffix(last_checked)
+            ),
+            pal.red,
+        ),
+    };
+
+    let release_url_btn = release_url.clone();
+    let version_action: gpui_kit::AnyElement = match upd.phase {
+        UpdatePhase::Idle | UpdatePhase::UpToDate | UpdatePhase::Failed => div()
+            .id(gpui_kit::SharedString::from(format!("{id_prefix}-upd-check")))
+            .flex_shrink_0()
+            .h(px(30.0))
+            .px(px(14.0))
+            .rounded(px(8.0))
+            .bg(pal.card_bg)
+            .border_1()
+            .border_color(pal.border)
+            .shadow_xs()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .whitespace_nowrap()
+            .text_size(px(12.0))
+            .font_semibold()
+            .text_color(pal.text_primary)
+            .hover(move |s| s.bg(pal.card_hover))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.check_for_updates(cx);
+            }))
+            .child("检查更新")
+            .into_any_element(),
+        UpdatePhase::Checking => div()
+            .flex_shrink_0()
+            .h(px(30.0))
+            .px(px(14.0))
+            .rounded(px(8.0))
+            .bg(pal.card_subtle)
+            .border_1()
+            .border_color(pal.divider)
+            .flex()
+            .items_center()
+            .justify_center()
+            .whitespace_nowrap()
+            .text_size(px(12.0))
+            .font_semibold()
+            .text_color(pal.text_muted)
+            .child("检查中…")
+            .into_any_element(),
+        UpdatePhase::Available => h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .id(gpui_kit::SharedString::from(format!("{id_prefix}-upd-open-rel")))
+                    .flex_shrink_0()
+                    .h(px(30.0))
+                    .px(px(11.0))
+                    .rounded(px(8.0))
+                    .bg(pal.card_bg)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .text_size(px(12.0))
+                    .text_color(pal.text_secondary)
+                    .hover(move |s| s.bg(pal.card_hover).text_color(pal.text_primary))
+                    .on_click(move |_, _, cx| {
+                        cx.open_url(&release_url_btn);
+                    })
+                    .child("查看说明"),
+            )
+            .child(
+                div()
+                    .id(gpui_kit::SharedString::from(format!("{id_prefix}-upd-download")))
+                    .flex_shrink_0()
+                    .h(px(30.0))
+                    .px(px(13.0))
+                    .rounded(px(8.0))
+                    .bg(pal.accent)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .text_size(px(12.0))
+                    .font_semibold()
+                    .text_color(pal.accent_fg)
+                    .hover(move |s| s.bg(pal.accent_hover))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.download_update(cx);
+                    }))
+                    .child("下载更新"),
+            )
+            .into_any_element(),
+        UpdatePhase::Downloading => div()
+            .flex_shrink_0()
+            .h(px(30.0))
+            .px(px(12.0))
+            .rounded(px(8.0))
+            .bg(pal.accent_soft)
+            .border_1()
+            .border_color(pal.accent_border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .whitespace_nowrap()
+            .text_size(px(12.0))
+            .font_semibold()
+            .text_color(pal.accent)
+            .child(if upd.total_bytes > 0 {
+                format!("{dl_pct}%")
+            } else {
+                "下载中…".into()
+            })
+            .into_any_element(),
+        UpdatePhase::ReadyToInstall => h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .id(gpui_kit::SharedString::from(format!("{id_prefix}-upd-ready-rel")))
+                    .flex_shrink_0()
+                    .h(px(30.0))
+                    .px(px(11.0))
+                    .rounded(px(8.0))
+                    .bg(pal.card_bg)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .text_size(px(12.0))
+                    .text_color(pal.text_secondary)
+                    .hover(move |s| s.bg(pal.card_hover).text_color(pal.text_primary))
+                    .on_click(move |_, _, cx| {
+                        cx.open_url(&release_url_btn);
+                    })
+                    .child("更新日志"),
+            )
+            .child(
+                div()
+                    .id(gpui_kit::SharedString::from(format!("{id_prefix}-upd-install")))
+                    .flex_shrink_0()
+                    .h(px(30.0))
+                    .px(px(13.0))
+                    .rounded(px(8.0))
+                    .bg(pal.accent)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .text_size(px(12.0))
+                    .font_semibold()
+                    .text_color(pal.accent_fg)
+                    .hover(move |s| s.bg(pal.accent_hover))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.install_update(cx);
+                    }))
+                    .child("立即重启更新"),
+            )
+            .into_any_element(),
+        UpdatePhase::Applying => div()
+            .flex_shrink_0()
+            .h(px(30.0))
+            .px(px(14.0))
+            .rounded(px(8.0))
+            .bg(pal.card_subtle)
+            .border_1()
+            .border_color(pal.divider)
+            .flex()
+            .items_center()
+            .justify_center()
+            .whitespace_nowrap()
+            .text_size(px(12.0))
+            .font_semibold()
+            .text_color(pal.text_muted)
+            .child("正在重启…")
+            .into_any_element(),
+    };
+
+    let mut version_row = v_flex()
+        .w_full()
+        .px(px(14.0))
+        .py(px(12.0))
+        .gap(px(8.0))
+        .border_b_1()
+        .border_color(pal.divider)
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_semibold()
+                                .text_color(pal.text_primary)
+                                .child("版本"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(subtitle_color)
+                                .child(subtitle),
+                        ),
+                )
+                .child(version_action),
+        );
+
+    if upd.phase == UpdatePhase::Downloading {
+        version_row = version_row.child(
+            div()
+                .w_full()
+                .h(px(4.0))
+                .rounded_full()
+                .bg(pal.card_subtle)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(gpui_kit::relative(dl_ratio.max(0.04)))
+                        .rounded_full()
+                        .bg(pal.accent),
+                ),
+        );
+    }
+
+    if matches!(
+        upd.phase,
+        UpdatePhase::Available | UpdatePhase::ReadyToInstall
+    ) && let Some(ref notes) = upd.release_notes
+    {
+        version_row = version_row.child(
+            div()
+                .w_full()
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(pal.card_subtle)
+                .border_1()
+                .border_color(pal.divider)
+                .text_size(px(11.0))
+                .text_color(pal.text_secondary)
+                .child(notes.clone()),
+        );
+    }
+
+    if let Some(ref err) = upd.error {
+        let manual_url = release_url.clone();
+        version_row = version_row.child(
+            h_flex()
+                .w_full()
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(8.0))
+                .bg(pal.red_soft)
+                .border_1()
+                .border_color(pal.red_border)
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11.0))
+                        .text_color(pal.red)
+                        .child(err.clone()),
+                )
+                .child(
+                    div()
+                        .id(gpui_kit::SharedString::from(format!(
+                            "{id_prefix}-upd-manual-dl"
+                        )))
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(6.0))
+                        .bg(pal.card_bg)
+                        .border_1()
+                        .border_color(pal.red_border)
+                        .cursor_pointer()
+                        .whitespace_nowrap()
+                        .text_size(px(11.0))
+                        .font_semibold()
+                        .text_color(pal.red)
+                        .hover(move |s| s.bg(pal.card_hover))
+                        .on_click(move |_, _, cx| {
+                            cx.open_url(&manual_url);
+                        })
+                        .child("手动下载"),
+                ),
+        );
+    }
+
+    setting_card(pal)
+        .child(version_row)
+        .child(setting_row(
+            "自动检查更新",
+            "HyperDrop 打开期间每天一次。",
+            pal,
+            true,
+            Switch::new(gpui_kit::SharedString::from(format!(
+                "{id_prefix}-sw-auto-check-update"
+            )))
+            .checked(app.config.auto_check_updates)
+            .on_click(cx.listener(|this, checked, _, cx| {
+                this.config.auto_check_updates = *checked;
+                this.save_config();
+                cx.notify();
+            })),
+        ))
+        .child(setting_row(
+            "自动下载并安装更新",
+            "更新会在下次打开 HyperDrop 时生效。",
+            pal,
+            false,
+            Switch::new(gpui_kit::SharedString::from(format!(
+                "{id_prefix}-sw-auto-dl-update"
+            )))
+            .checked(app.config.auto_download_updates)
+            .on_click(cx.listener(|this, checked, _, cx| {
+                this.config.auto_download_updates = *checked;
+                this.save_config();
+                cx.notify();
+            })),
+        ))
 }
 
 fn seg_pill(

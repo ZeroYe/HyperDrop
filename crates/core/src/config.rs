@@ -76,6 +76,10 @@ fn default_high_speed_transfer() -> bool {
     cfg!(target_os = "windows")
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -98,6 +102,12 @@ pub struct AppConfig {
     pub show_clipboard_popup: bool,
     pub auto_open_folder_on_receive: bool,
     pub show_shell_menu: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default = "default_true")]
+    pub auto_download_updates: bool,
+    #[serde(default)]
+    pub last_update_check_secs: Option<u64>,
     pub setup_completed: bool,
     pub device_name: String,
     pub settings_window_pos: Option<[f32; 2]>,
@@ -134,6 +144,9 @@ impl Default for AppConfig {
             show_clipboard_popup: true,
             auto_open_folder_on_receive: false,
             show_shell_menu: true,
+            auto_check_updates: true,
+            auto_download_updates: true,
+            last_update_check_secs: None,
             setup_completed: true,
             device_name: host,
             settings_window_pos: None,
@@ -206,6 +219,9 @@ mod tests {
         assert_eq!(cfg.accent_color, AccentColor::Teal);
         assert_eq!(cfg.card_radius, 12);
         assert_eq!(cfg.high_speed_transfer, default_high_speed_transfer());
+        assert!(cfg.auto_check_updates);
+        assert!(cfg.auto_download_updates);
+        assert_eq!(cfg.last_update_check_secs, None);
         assert_eq!(cfg.device_name, "TestPC");
     }
 
@@ -231,6 +247,9 @@ mod tests {
         cfg.card_radius = 16;
         cfg.prefer_list_view = true;
         cfg.high_speed_transfer = true;
+        cfg.auto_check_updates = false;
+        cfg.auto_download_updates = false;
+        cfg.last_update_check_secs = Some(1_766_800_000);
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(json.contains("\"dark\""));
         assert!(json.contains("\"indigo\""));
@@ -241,5 +260,8 @@ mod tests {
         assert_eq!(decoded.card_radius, 16);
         assert!(decoded.prefer_list_view);
         assert!(decoded.high_speed_transfer);
+        assert!(!decoded.auto_check_updates);
+        assert!(!decoded.auto_download_updates);
+        assert_eq!(decoded.last_update_check_secs, Some(1_766_800_000));
     }
 }
