@@ -6,11 +6,10 @@ use super::{
 };
 use crate::daemon::format_bytes;
 use gpui_kit::{
-    Context, ExternalPaths, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
+    Context, ExternalPaths, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
     component::{
         StyledExt as _,
-        button::{Button, ButtonVariants as _},
         h_flex,
         scroll::ScrollableElement as _,
         v_flex,
@@ -22,21 +21,19 @@ pub fn render_send_window_body(
     pal: Palette,
     cx: &mut Context<HyperDropApp>,
 ) -> impl IntoElement {
-    let mut body = v_flex()
-        .flex_1()
+    let mut content = v_flex()
         .w_full()
-        .overflow_y_scrollbar()
         .px(px(16.0))
         .py(px(12.0))
         .gap(px(12.0));
 
     // 1. Account warning if logged out.
     if app.account.is_none() {
-        body = body.child(
+        content = content.child(
             h_flex()
                 .w_full()
                 .px(px(12.0))
-                .py(px(10.0))
+                .py(px(9.0))
                 .rounded(px(pal.radius))
                 .bg(pal.amber_soft)
                 .border_1()
@@ -47,37 +44,44 @@ pub fn render_send_window_body(
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .text_size(px(12.0))
                         .font_semibold()
                         .text_color(pal.text_primary)
                         .child("尚未登录小米账号，请先在主窗口扫码登录"),
                 )
-                .child(
-                    Button::new("send-open-login")
-                        .primary()
-                        .label("去登录")
-                        .on_click(|_, _, _| {
-                            crate::ipc::spawn_main_window("account");
-                        }),
-                ),
+                .child(compact_pill_btn(
+                    "send-open-login",
+                    "去登录",
+                    pal.accent,
+                    pal.accent,
+                    pal.accent_fg,
+                    pal.accent_hover,
+                    pal.accent_fg,
+                    |_, _, _| {
+                        crate::ipc::spawn_main_window("account");
+                    },
+                )),
         );
     }
 
     // 2. File summary / drop staging area.
-    body = body.child(render_send_file_card(app, pal, cx));
+    content = content.child(render_send_file_card(app, pal, cx));
 
     // 3. Transfer progress or completion banner.
     if let Some((ok, msg)) = &app.send_result_overlay {
         let ok = *ok;
-        body = body.child(
+        let btn_border = if ok { pal.green_border } else { pal.red_border };
+        let btn_fg = if ok { pal.green_text } else { pal.red };
+        content = content.child(
             h_flex()
                 .w_full()
                 .px(px(12.0))
-                .py(px(10.0))
+                .py(px(8.0))
                 .rounded(px(pal.radius))
                 .bg(if ok { pal.green_soft } else { pal.red_soft })
                 .border_1()
-                .border_color(if ok { pal.green_border } else { pal.red_border })
+                .border_color(btn_border)
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
@@ -93,29 +97,37 @@ pub fn render_send_window_body(
                             } else {
                                 AppIcon::CircleAlert
                             })
+                            .flex_shrink_0()
                             .size(px(16.0))
-                            .text_color(if ok { pal.green_text } else { pal.red }),
+                            .text_color(btn_fg),
                         )
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
                                 .text_size(px(12.0))
                                 .font_semibold()
                                 .text_color(pal.text_primary)
                                 .child(msg.clone()),
                         ),
                 )
-                .child(
-                    Button::new("send-result-dismiss")
-                        .ghost()
-                        .label(if ok { "继续发送" } else { "关闭提示" })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.send_result_overlay = None;
-                            this.send_mode = SendUiMode::InApp;
-                            cx.notify();
-                        })),
-                ),
+                .child(compact_pill_btn(
+                    "send-result-dismiss",
+                    if ok { "继续发送" } else { "关闭提示" },
+                    pal.card_bg,
+                    btn_border,
+                    btn_fg,
+                    pal.card_hover,
+                    btn_fg,
+                    cx.listener(|this, _, _, cx| {
+                        this.send_result_overlay = None;
+                        this.send_mode = SendUiMode::InApp;
+                        cx.notify();
+                    }),
+                )),
         );
     } else if let Some(tr) = &app.transfer
         && !tr.done
@@ -130,7 +142,7 @@ pub fn render_send_window_body(
         } else {
             "取消接收"
         };
-        body = body.child(
+        content = content.child(
             v_flex()
                 .w_full()
                 .px(px(12.0))
@@ -218,7 +230,7 @@ pub fn render_send_window_body(
         && tr.done
         && tr.cancelled
     {
-        body = body.child(
+        content = content.child(
             h_flex()
                 .w_full()
                 .px(px(12.0))
@@ -238,6 +250,7 @@ pub fn render_send_window_body(
                         .gap(px(7.0))
                         .child(
                             theme::icon(AppIcon::X)
+                                .flex_shrink_0()
                                 .size(px(14.0))
                                 .text_color(pal.amber),
                         )
@@ -280,15 +293,24 @@ pub fn render_send_window_body(
     }
 
     // 4. Nearby devices radar / list.
-    body = body
+    content = content
         .child(radar::render_nearby_header(app, pal, "send", cx))
         .child(radar::render_nearby_devices(app, pal, "send", cx));
 
-    // Footer bar.
+    let body = div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scrollbar()
+        .child(content);
+
+    // Footer bar pinned cleanly at the bottom without ever shrinking or clipping.
     let footer = h_flex()
+        .flex_shrink_0()
         .w_full()
         .px(px(16.0))
-        .py(px(10.0))
+        .py(px(9.0))
+        .gap(px(10.0))
         .border_t_1()
         .border_color(pal.divider)
         .bg(pal.card_bg)
@@ -296,6 +318,11 @@ pub fn render_send_window_body(
         .justify_between()
         .child(
             div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
                 .text_size(px(11.5))
                 .text_color(pal.text_muted)
                 .child(if app.send_queue.is_empty() {
@@ -306,27 +333,75 @@ pub fn render_send_window_body(
         )
         .child(
             h_flex()
+                .flex_shrink_0()
                 .items_center()
-                .gap(px(8.0))
-                .child(
-                    Button::new("send-footer-open-home")
-                        .ghost()
-                        .label("打开主窗口")
-                        .on_click(|_, _, _| {
-                            crate::ipc::spawn_main_window("home");
-                        }),
-                )
-                .child(
-                    Button::new("send-footer-close")
-                        .ghost()
-                        .label("关闭")
-                        .on_click(|_, window, _| {
-                            window.remove_window();
-                        }),
-                ),
+                .gap(px(6.0))
+                .child(compact_pill_btn(
+                    "send-footer-open-home",
+                    "打开主窗口",
+                    pal.card_subtle,
+                    pal.border,
+                    pal.text_primary,
+                    pal.card_hover,
+                    pal.text_primary,
+                    |_, _, _| {
+                        crate::ipc::spawn_main_window("home");
+                    },
+                ))
+                .child(compact_pill_btn(
+                    "send-footer-close",
+                    "关闭",
+                    pal.card_bg,
+                    pal.border,
+                    pal.text_secondary,
+                    pal.card_hover,
+                    pal.text_primary,
+                    |_, window, _| {
+                        window.remove_window();
+                    },
+                )),
         );
 
-    v_flex().size_full().child(body).child(footer)
+    v_flex()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_hidden()
+        .child(body)
+        .child(footer)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compact_pill_btn(
+    id: &'static str,
+    label: &'static str,
+    bg: Hsla,
+    border: Hsla,
+    fg: Hsla,
+    hover_bg: Hsla,
+    hover_fg: Hsla,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .h(px(26.0))
+        .px(px(10.0))
+        .rounded(px(7.0))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .whitespace_nowrap()
+        .text_size(px(11.5))
+        .font_semibold()
+        .text_color(fg)
+        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+        .on_click(on_click)
+        .child(label)
 }
 
 fn render_send_file_card(
@@ -381,6 +456,7 @@ fn render_send_file_card(
                         .gap(px(9.0))
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .h(px(34.0))
                                 .w(px(34.0))
                                 .rounded(px(9.0))
@@ -410,6 +486,9 @@ fn render_send_file_card(
                                 )
                                 .child(
                                     div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
                                         .text_size(px(11.0))
                                         .text_color(pal.text_muted)
                                         .child(if total_size > 0 {
@@ -446,6 +525,11 @@ fn render_send_file_card(
             .gap(px(6.0))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .text_size(px(12.5))
                     .font_semibold()
                     .text_color(pal.text_primary)
@@ -457,6 +541,7 @@ fn render_send_file_card(
             )
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .items_center()
                     .gap(px(6.0))
                     .child(home::action_chip(

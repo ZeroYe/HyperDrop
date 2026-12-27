@@ -812,6 +812,7 @@ pub fn action_chip(
 ) -> impl IntoElement {
     let mut el = div()
         .id(id)
+        .flex_shrink_0()
         .h(px(28.0))
         .px(px(10.0))
         .rounded(px(8.0))
@@ -819,6 +820,7 @@ pub fn action_chip(
         .items_center()
         .gap(px(5.0))
         .cursor_pointer()
+        .whitespace_nowrap()
         .text_size(px(11.5))
         .font_semibold()
         .on_click(on_click);

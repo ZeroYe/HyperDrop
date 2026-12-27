@@ -55,8 +55,8 @@ const MAIN_COMPACT_H: f32 = 690.0;
 const MAIN_EXPANDED_W: f32 = 780.0;
 const MAIN_EXPANDED_H: f32 = 670.0;
 const SEND_W: f32 = 432.0;
-const SEND_H_CONTEXT: f32 = 515.0;
-const SEND_H_INAPP: f32 = 585.0;
+const SEND_H_CONTEXT: f32 = 560.0;
+const SEND_H_INAPP: f32 = 595.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavPage {
@@ -1331,6 +1331,7 @@ impl HyperDropApp {
         let bar = h_flex()
             .w_full()
             .h(px(42.0))
+            .flex_shrink_0()
             .bg(pal.canvas_bg)
             .border_b_1()
             .border_color(pal.divider)
@@ -1662,11 +1663,13 @@ impl Render for HyperDropApp {
                 .flex_1()
                 .min_h_0()
                 .w_full()
+                .overflow_hidden()
                 .child(self.render_sidebar(pal, cx))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
+                        .min_h_0()
                         .h_full()
                         .overflow_y_scrollbar()
                         .child(content),
@@ -1676,6 +1679,7 @@ impl Render for HyperDropApp {
 
         v_flex()
             .size_full()
+            .overflow_hidden()
             .bg(pal.canvas_bg)
             .text_color(pal.text_primary)
             .font_family(theme::preferred_ui_font())

@@ -17,11 +17,12 @@ use hyperdrop_core::discovery::DeviceEndpoint;
 use std::f32::consts::PI;
 
 pub const RADAR_STAGE_W: f32 = 372.0;
-pub const RADAR_STAGE_H: f32 = 244.0;
+pub const RADAR_STAGE_H: f32 = 256.0;
 const RADAR_CENTER_X: f32 = RADAR_STAGE_W * 0.5;
 const RADAR_CENTER_Y: f32 = 114.0;
-const RADAR_ORBIT_RX: f32 = 116.0;
-const RADAR_ORBIT_RY: f32 = 68.0;
+const RADAR_ORBIT_RX: f32 = 126.0;
+const RADAR_ORBIT_RY: f32 = 84.0;
+const RADAR_NODE_W: f32 = 112.0;
 const MAX_RADAR_DEVICES: usize = 6;
 
 /// Compute well-balanced `(x, y)` coordinates on the radar ellipse for up to 6 devices.
@@ -31,19 +32,17 @@ pub fn compute_orbit_positions(count: usize, width: f32, height: f32) -> Vec<(f3
         return Vec::new();
     }
     let cx = width * 0.5;
-    let cy = (height * 0.467).min(RADAR_CENTER_Y);
-    let rx = (width * 0.312).min(RADAR_ORBIT_RX);
-    let ry = (height * 0.278).min(RADAR_ORBIT_RY);
+    let cy = (height * (RADAR_CENTER_Y / RADAR_STAGE_H)).min(RADAR_CENTER_Y);
+    let rx = (width * (RADAR_ORBIT_RX / RADAR_STAGE_W)).min(RADAR_ORBIT_RX);
+    let ry = (height * (RADAR_ORBIT_RY / RADAR_STAGE_H)).min(RADAR_ORBIT_RY);
 
     let angles_deg: Vec<f32> = match n {
         1 => vec![-32.0],
         2 => vec![-148.0, -32.0],
-        3 => vec![-148.0, -32.0, 90.0],
-        4 => vec![-145.0, -35.0, 35.0, 145.0],
-        5 => vec![-152.0, -90.0, -28.0, 34.0, 146.0],
-        _ => (0..n)
-            .map(|i| -150.0 + (360.0 / n as f32) * i as f32)
-            .collect(),
+        3 => vec![-146.0, -34.0, 90.0],
+        4 => vec![-142.0, -38.0, 38.0, 142.0],
+        5 => vec![-144.0, -90.0, -36.0, 44.0, 136.0],
+        _ => vec![-144.0, -90.0, -36.0, 36.0, 90.0, 144.0],
     };
 
     angles_deg
@@ -308,8 +307,8 @@ fn render_radar_card(
             // Concentric radar rings with gentle outer fade.
             let rings = [
                 (44.0, ring_color.opacity(0.95), 1.15),
-                (82.0, ring_color.opacity(0.68), 1.05),
-                (118.0, ring_color.opacity(0.42), 1.0),
+                (78.0, ring_color.opacity(0.68), 1.05),
+                (110.0, ring_color.opacity(0.42), 1.0),
             ];
             for (r, color, width) in rings {
                 if let Some(path) = build_arc_path(cx, cy, r, 0.0, 2.0 * PI, width, 72) {
@@ -438,9 +437,9 @@ fn render_radar_card(
                     "{id_prefix}-radar-node-{idx}"
                 )))
                 .absolute()
-                .left(px(nx - 48.0))
+                .left(px(nx - RADAR_NODE_W * 0.5))
                 .top(px(ny - 23.0))
-                .w(px(96.0))
+                .w(px(RADAR_NODE_W))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.trigger_device_send(dev_click.clone(), window, cx);
@@ -518,10 +517,10 @@ fn render_radar_card(
                         .child(
                             v_flex()
                                 .items_center()
-                                .max_w(px(94.0))
+                                .max_w(px(RADAR_NODE_W - 2.0))
                                 .child(
                                     div()
-                                        .max_w(px(94.0))
+                                        .max_w(px(RADAR_NODE_W - 2.0))
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis()
@@ -571,16 +570,30 @@ fn render_radar_card(
             div()
                 .pb(px(6.0))
                 .child(
-                    Button::new(gpui_kit::SharedString::from(format!(
-                        "{id_prefix}-radar-overflow"
-                    )))
-                    .ghost()
-                    .label(format!("还有 {overflow_count} 台设备 · 切换列表视图查看全部"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.config.prefer_list_view = true;
-                        this.save_config();
-                        cx.notify();
-                    })),
+                    div()
+                        .id(gpui_kit::SharedString::from(format!(
+                            "{id_prefix}-radar-overflow"
+                        )))
+                        .h(px(24.0))
+                        .px(px(10.0))
+                        .rounded(px(6.0))
+                        .bg(pal.card_subtle)
+                        .border_1()
+                        .border_color(pal.border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .font_semibold()
+                        .text_color(pal.accent)
+                        .hover(move |s| s.bg(pal.card_hover))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.prefer_list_view = true;
+                            this.save_config();
+                            cx.notify();
+                        }))
+                        .child(format!("还有 {overflow_count} 台设备 · 切换列表视图查看全部")),
                 ),
         );
     } else if let Some(hint) = footer_hint {
@@ -718,6 +731,7 @@ fn render_device_list_card(
                     .gap(px(10.0))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .relative()
                             .h(px(38.0))
                             .w(px(38.0))
@@ -743,10 +757,12 @@ fn render_device_list_card(
                             .gap(px(2.0))
                             .child(
                                 h_flex()
+                                    .min_w_0()
                                     .items_center()
                                     .gap(px(6.0))
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_size(px(13.0))
                                             .font_semibold()
                                             .text_color(pal.text_primary)
@@ -757,6 +773,7 @@ fn render_device_list_card(
                                     )
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .px(px(6.0))
                                             .py(px(1.0))
                                             .rounded_full()
@@ -777,6 +794,9 @@ fn render_device_list_card(
                             )
                             .child(
                                 div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
                                     .text_size(px(11.0))
                                     .text_color(pal.text_muted)
                                     .child(format!(
@@ -789,30 +809,61 @@ fn render_device_list_card(
             )
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .items_center()
                     .gap(px(6.0))
                     .when(!connected && app.account.is_some(), |el| {
                         el.child(
-                            Button::new(gpui_kit::SharedString::from(format!(
-                                "{id_prefix}-list-conn-{idx}"
-                            )))
-                            .ghost()
-                            .label("连接")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.connect_device(dev_conn.clone());
-                                cx.notify();
-                            })),
+                            div()
+                                .id(gpui_kit::SharedString::from(format!(
+                                    "{id_prefix}-list-conn-{idx}"
+                                )))
+                                .flex_shrink_0()
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .rounded(px(8.0))
+                                .bg(pal.card_bg)
+                                .border_1()
+                                .border_color(pal.border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .whitespace_nowrap()
+                                .text_size(px(11.5))
+                                .font_semibold()
+                                .text_color(pal.text_primary)
+                                .hover(move |s| s.bg(pal.card_hover))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.connect_device(dev_conn.clone());
+                                    cx.notify();
+                                }))
+                                .child("连接"),
                         )
                     })
                     .child(
-                        Button::new(gpui_kit::SharedString::from(format!(
-                            "{id_prefix}-list-send-{idx}"
-                        )))
-                        .primary()
-                        .label(send_label)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.trigger_device_send(dev_send.clone(), window, cx);
-                        })),
+                        div()
+                            .id(gpui_kit::SharedString::from(format!(
+                                "{id_prefix}-list-send-{idx}"
+                            )))
+                            .flex_shrink_0()
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(pal.accent)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .text_size(px(11.5))
+                            .font_semibold()
+                            .text_color(pal.accent_fg)
+                            .hover(move |s| s.bg(pal.accent_hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.trigger_device_send(dev_send.clone(), window, cx);
+                            }))
+                            .child(send_label),
                     ),
             );
 
@@ -826,23 +877,68 @@ fn render_device_list_card(
 mod tests {
     use super::*;
 
+    fn boxes_overlap(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
+        a.0 < b.2 && a.2 > b.0 && a.1 < b.3 && a.3 > b.1
+    }
+
     #[test]
     fn radar_orbit_positions_fit_cleanly_inside_stage() {
+        // Center hub ("本机"): 44px circle + 4px gap + ~17px pill label, expanded by 6px clearance.
+        let hub_box = (
+            RADAR_CENTER_X - 32.0,
+            RADAR_CENTER_Y - 28.0,
+            RADAR_CENTER_X + 32.0,
+            RADAR_CENTER_Y + 49.0,
+        );
+        let half_w = RADAR_NODE_W * 0.5;
+
         for count in 1..=8 {
             let pts = compute_orbit_positions(count, RADAR_STAGE_W, RADAR_STAGE_H);
             assert_eq!(pts.len(), count.min(MAX_RADAR_DEVICES));
-            for (x, y) in pts {
-                // Node box is 96px wide centered on x, circle top is y - 23, label bottom ~ y + 53.
-                assert!(x - 48.0 >= 0.0, "left clip for count={count}: x={x}");
+            let mut node_boxes = Vec::with_capacity(pts.len());
+            for (idx, &(x, y)) in pts.iter().enumerate() {
+                // Node box is RADAR_NODE_W wide centered on x, circle top is y - 23, label bottom ~ y + 55.
                 assert!(
-                    x + 48.0 <= RADAR_STAGE_W,
-                    "right clip for count={count}: x={x}"
+                    x - half_w >= 0.0,
+                    "left clip for count={count} idx={idx}: x={x}"
                 );
-                assert!(y - 23.0 >= 0.0, "top clip for count={count}: y={y}");
                 assert!(
-                    y + 53.0 <= RADAR_STAGE_H,
-                    "bottom clip for count={count}: y={y}"
+                    x + half_w <= RADAR_STAGE_W,
+                    "right clip for count={count} idx={idx}: x={x}"
                 );
+                assert!(
+                    y - 23.0 >= 0.0,
+                    "top clip for count={count} idx={idx}: y={y}"
+                );
+                assert!(
+                    y + 55.0 <= RADAR_STAGE_H,
+                    "bottom clip for count={count} idx={idx}: y={y}"
+                );
+
+                let circle_box = (x - 23.0, y - 23.0, x + 23.0, y + 23.0);
+                let label_box = (x - half_w, y + 27.0, x + half_w, y + 55.0);
+                assert!(
+                    !boxes_overlap(circle_box, hub_box),
+                    "node circle crowds center hub for count={count} idx={idx}: ({x}, {y})"
+                );
+                assert!(
+                    !boxes_overlap(label_box, hub_box),
+                    "node label crowds center hub for count={count} idx={idx}: ({x}, {y})"
+                );
+                node_boxes.push((circle_box, label_box));
+            }
+            for i in 0..node_boxes.len() {
+                for j in (i + 1)..node_boxes.len() {
+                    let (ci, li) = node_boxes[i];
+                    let (cj, lj) = node_boxes[j];
+                    assert!(
+                        !boxes_overlap(ci, cj)
+                            && !boxes_overlap(ci, lj)
+                            && !boxes_overlap(li, cj)
+                            && !boxes_overlap(li, lj),
+                        "node overlap for count={count}: {i} vs {j}"
+                    );
+                }
             }
         }
     }
