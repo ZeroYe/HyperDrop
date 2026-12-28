@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ZeroYe/HyperDrop/releases/latest"><strong>下载最新 Release (v1.1.0)</strong></a> ·
+  <a href="https://github.com/ZeroYe/HyperDrop/releases/latest"><strong>下载最新 Release (v1.1.1)</strong></a> ·
   <a href="#核心特性">核心特性</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#架构与性能">架构与性能</a> ·
@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 1.1.0" src="https://img.shields.io/badge/Version-v1.1.0-2563EB">
+  <img alt="Version 1.1.1" src="https://img.shields.io/badge/Version-v1.1.1-2563EB">
   <img alt="Platform Windows x64" src="https://img.shields.io/badge/Platform-Windows%20x64-0078D4">
   <img alt="UI GPUI" src="https://img.shields.io/badge/UI-GPUI%20%2B%20gpui--kit-0F766E">
   <img alt="Peak Speed 60+ MB/s" src="https://img.shields.io/badge/Speed-60%2B%20MB%2Fs-F59E0B">
@@ -61,7 +61,7 @@
 
 ### 1. 下载运行（Windows 10 / 11 x64）
 
-前往 [**GitHub Releases**](https://github.com/ZeroYe/HyperDrop/releases/latest) 下载 `HyperDrop-v1.1.0-win64.zip`（或单文件 `hyperdrop.exe`），解压到固定目录后双击运行 `hyperdrop.exe`：
+前往 [**GitHub Releases**](https://github.com/ZeroYe/HyperDrop/releases/latest) 下载 `HyperDrop-v1.1.1-win64.zip`（或单文件 `hyperdrop.exe`），解压到固定目录后双击运行 `hyperdrop.exe`：
 
 1. **放行防火墙（推荐首次点击一次）**：打开左侧 **「诊断与日志」** 或 **「传输与剪贴板」** → 点击 **「一键放行防火墙（自动提权）」** → 在系统 UAC 弹窗点击「是」。
 2. **扫码登录**：打开左侧 **「小米账号」** → 使用同一小米账号的手机或平板扫码登录。
@@ -81,7 +81,7 @@ cargo build --release --target x86_64-pc-windows-msvc
 可选使用打包脚本生成便携发布压缩包、独立插件包与校验文件：
 
 ```powershell
-pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Version 1.1.0
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Version 1.1.1
 ```
 
 ---

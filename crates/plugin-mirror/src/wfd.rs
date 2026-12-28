@@ -1,32 +1,42 @@
 //! Pure-Rust Wi-Fi Display (WFD) RTSP/RTP client for Xiaomi Mirror video streams.
-//! Handles M1-M7 RTSP negotiation, RTP sequence gap IDR recovery, RTCP RR keepalive,
-//! and graceful TEARDOWN on stop.
+//! Handles M1-M7 RTSP negotiation, batched non-blocking UDP draining, RTP sequence gap
+//! IDR recovery, RTCP RR keepalive, and graceful TEARDOWN on stop.
 use anyhow::{Context, Result, ensure};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     collections::BTreeMap,
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc::{SyncSender, TrySendError},
     },
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
-    sync::{Notify, mpsc},
+    sync::Notify,
 };
 
 const MAX_RTSP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_RTSP_BODY_BYTES: usize = 1024 * 1024;
-const RTP_IDR_COOLDOWN: Duration = Duration::from_millis(600);
+const AUTO_IDR_COOLDOWN: Duration = Duration::from_millis(350);
+const RTP_RECV_BUF_BYTES: usize = 8 * 1024 * 1024;
+const MAX_UDP_BATCH_PACKETS: usize = 64;
+const MAX_COALESCED_TS_BYTES: usize = 32 * 1024;
+
+pub struct TsChunk {
+    pub data: Vec<u8>,
+    pub discontinuity: bool,
+}
 
 pub struct WfdControl {
     stopped: AtomicBool,
     stop_notify: Notify,
     keyframe_requested: AtomicBool,
     keyframe_notify: Notify,
+    last_auto_idr: Mutex<Option<Instant>>,
 }
 
 impl WfdControl {
@@ -36,6 +46,7 @@ impl WfdControl {
             stop_notify: Notify::new(),
             keyframe_requested: AtomicBool::new(false),
             keyframe_notify: Notify::new(),
+            last_auto_idr: Mutex::new(None),
         })
     }
 
@@ -48,7 +59,22 @@ impl WfdControl {
         self.stopped.load(Ordering::Acquire)
     }
 
+    /// Manual keyframe request (e.g. user clicked "刷新") — always sends immediately.
     pub fn request_keyframe(&self) {
+        *self.last_auto_idr.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        self.keyframe_requested.store(true, Ordering::Release);
+        self.keyframe_notify.notify_one();
+    }
+
+    /// Automatic recovery keyframe request on RTP gap, TS discontinuity, or decoder error
+    /// (cooldown-throttled to avoid spamming RTSP SET_PARAMETER).
+    pub fn request_keyframe_auto(&self) {
+        let mut last = self.last_auto_idr.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < AUTO_IDR_COOLDOWN) {
+            return;
+        }
+        *last = Some(Instant::now());
+        drop(last);
         self.keyframe_requested.store(true, Ordering::Release);
         self.keyframe_notify.notify_one();
     }
@@ -191,27 +217,38 @@ fn rtp_payload(packet: &[u8]) -> Result<&[u8]> {
     Ok(&packet[offset..packet.len() - padding])
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RtpOrder {
+    InOrder,
+    Gap(u64),
+    LateOrDuplicate,
+}
+
 #[derive(Default)]
 struct RtpSequence {
     source: Option<(u32, u16)>,
 }
 
 impl RtpSequence {
-    fn observe(&mut self, packet: &[u8]) -> u64 {
+    fn observe(&mut self, packet: &[u8]) -> RtpOrder {
         let ssrc = u32::from_be_bytes(packet[8..12].try_into().unwrap());
         let seq = u16::from_be_bytes([packet[2], packet[3]]);
         if let Some((prev_ssrc, next)) = self.source
             && prev_ssrc == ssrc
         {
             let gap = seq.wrapping_sub(next);
+            if gap == 0 {
+                self.source = Some((ssrc, seq.wrapping_add(1)));
+                return RtpOrder::InOrder;
+            }
             if gap >= 0x8000 {
-                return 0;
+                return RtpOrder::LateOrDuplicate;
             }
             self.source = Some((ssrc, seq.wrapping_add(1)));
-            return u64::from(gap);
+            return RtpOrder::Gap(u64::from(gap));
         }
         self.source = Some((ssrc, seq.wrapping_add(1)));
-        0
+        RtpOrder::InOrder
     }
 }
 
@@ -273,7 +310,7 @@ async fn bind_rtp_rtcp_pair() -> Result<(UdpSocket, UdpSocket, u16)> {
         };
         match pair {
             Ok((rtp, rtcp, rtp_port)) => {
-                let _ = socket2::SockRef::from(&rtp).set_recv_buffer_size(2 * 1024 * 1024);
+                let _ = socket2::SockRef::from(&rtp).set_recv_buffer_size(RTP_RECV_BUF_BYTES);
                 return Ok((rtp, rtcp, rtp_port));
             }
             Err(e) => last_err = Some(e),
@@ -284,12 +321,39 @@ async fn bind_rtp_rtcp_pair() -> Result<(UdpSocket, UdpSocket, u16)> {
         .unwrap_or_else(|| anyhow::anyhow!("无法绑定相邻 RTP/RTCP UDP 端口对")))
 }
 
-/// Connect to the phone's WFD RTSP server and pump raw MPEG-TS chunks into `ts_tx`.
+fn push_chunk(
+    ts_tx: &SyncSender<TsChunk>,
+    control: &WfdControl,
+    data: &mut Vec<u8>,
+    discontinuity: &mut bool,
+    pending_discontinuity: &mut bool,
+) -> bool {
+    if data.is_empty() && !*discontinuity {
+        return true;
+    }
+    let chunk = TsChunk {
+        data: std::mem::take(data),
+        discontinuity: *discontinuity || *pending_discontinuity,
+    };
+    *discontinuity = false;
+    *pending_discontinuity = false;
+    match ts_tx.try_send(chunk) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) => {
+            *pending_discontinuity = true;
+            control.request_keyframe_auto();
+            true
+        }
+        Err(TrySendError::Disconnected(_)) => false,
+    }
+}
+
+/// Connect to the phone's WFD RTSP server and pump coalesced MPEG-TS chunks into `ts_tx`.
 pub async fn run_wfd_stream(
     local_ip: Ipv4Addr,
     peer_ip: Ipv4Addr,
     rtsp_port: u16,
-    ts_tx: mpsc::Sender<Vec<u8>>,
+    ts_tx: SyncSender<TsChunk>,
     control: Arc<WfdControl>,
 ) -> Result<()> {
     let mut socket =
@@ -306,12 +370,13 @@ pub async fn run_wfd_stream(
     let mut options_sent = false;
     let mut setup_sent = false;
     let mut rtp_seq = RtpSequence::default();
-    let mut last_idr = Option::<Instant>::None;
+    let mut pending_discontinuity = false;
 
     let mut buffer = Vec::new();
     let mut tcp_buf = vec![0u8; 65536];
     let mut udp_buf = vec![0u8; 65536];
     let mut rtcp_buf = vec![0u8; 2048];
+    let mut batch_ts = Vec::<u8>::with_capacity(MAX_COALESCED_TS_BYTES);
 
     let result = async {
         loop {
@@ -344,25 +409,63 @@ pub async fn run_wfd_stream(
                     buffer.extend_from_slice(&tcp_buf[..n]);
                 }
                 pkt = rtp.recv_from(&mut udp_buf) => {
-                    let Ok((n, sender)) = pkt else { continue; };
-                    if sender.ip() != IpAddr::V4(peer_ip) {
-                        continue;
-                    }
-                    let Ok(payload) = rtp_payload(&udp_buf[..n]) else {
-                        continue;
-                    };
-                    let gap = rtp_seq.observe(&udp_buf[..n]);
-                    if gap > 0 && last_idr.is_none_or(|t| t.elapsed() >= RTP_IDR_COOLDOWN) {
-                        last_idr = Some(Instant::now());
-                        control.request_keyframe();
-                    }
-                    if payload.first() == Some(&0x47) && payload.len().is_multiple_of(188) {
-                        // Drop oldest pressure cleanly if decoder lags.
-                        if ts_tx.try_send(payload.to_vec()).is_err() {
-                            if ts_tx.is_closed() {
-                                break;
-                            }
+                    let Ok((first_n, first_sender)) = pkt else { continue; };
+                    batch_ts.clear();
+                    let mut batch_disc = false;
+                    let mut receiver_alive = true;
+
+                    let mut process_packet = |len: usize, sender: SocketAddr, buf: &[u8], batch: &mut Vec<u8>, disc: &mut bool, pend: &mut bool| -> bool {
+                        if sender.ip() != IpAddr::V4(peer_ip) {
+                            return true;
                         }
+                        let Ok(payload) = rtp_payload(&buf[..len]) else {
+                            return true;
+                        };
+                        match rtp_seq.observe(&buf[..len]) {
+                            RtpOrder::LateOrDuplicate => return true,
+                            RtpOrder::Gap(_) => {
+                                // Flush pre-gap data cleanly, then mark discontinuity and request IDR.
+                                if !batch.is_empty() && !push_chunk(&ts_tx, &control, batch, disc, pend) {
+                                    return false;
+                                }
+                                *disc = true;
+                                control.request_keyframe_auto();
+                            }
+                            RtpOrder::InOrder => {}
+                        }
+                        if payload.first() == Some(&0x47) && payload.len().is_multiple_of(188) {
+                            if batch.len() + payload.len() > MAX_COALESCED_TS_BYTES
+                                && !push_chunk(&ts_tx, &control, batch, disc, pend)
+                            {
+                                return false;
+                            }
+                            batch.extend_from_slice(payload);
+                        }
+                        true
+                    };
+
+                    if !process_packet(first_n, first_sender, &udp_buf, &mut batch_ts, &mut batch_disc, &mut pending_discontinuity) {
+                        break;
+                    }
+
+                    // Drain any additional datagrams already queued in the kernel UDP buffer
+                    // so bursty high-resolution frames are delivered with minimal scheduler overhead.
+                    for _ in 1..MAX_UDP_BATCH_PACKETS {
+                        match rtp.try_recv_from(&mut udp_buf) {
+                            Ok((n, sender)) => {
+                                if !process_packet(n, sender, &udp_buf, &mut batch_ts, &mut batch_disc, &mut pending_discontinuity) {
+                                    receiver_alive = false;
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+
+                    if !receiver_alive
+                        || !push_chunk(&ts_tx, &control, &mut batch_ts, &mut batch_disc, &mut pending_discontinuity)
+                    {
+                        break;
                     }
                 }
                 pkt = rtcp.recv_from(&mut rtcp_buf) => {
@@ -538,5 +641,24 @@ mod tests {
         let mut pkt = vec![0x80, 33, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1];
         pkt.extend_from_slice(&[0x47, 0x40, 0x00, 0x10]);
         assert_eq!(rtp_payload(&pkt).unwrap(), &[0x47, 0x40, 0x00, 0x10]);
+    }
+
+    #[test]
+    fn rtp_sequence_classifies_in_order_gap_and_late_packets() {
+        let mk = |seq: u16| -> [u8; 12] {
+            let mut p = [0u8; 12];
+            p[0] = 0x80;
+            p[2] = (seq >> 8) as u8;
+            p[3] = (seq & 0xFF) as u8;
+            p[11] = 7; // ssrc
+            p
+        };
+        let mut tracker = RtpSequence::default();
+        assert_eq!(tracker.observe(&mk(100)), RtpOrder::InOrder);
+        assert_eq!(tracker.observe(&mk(101)), RtpOrder::InOrder);
+        assert_eq!(tracker.observe(&mk(103)), RtpOrder::Gap(1));
+        assert_eq!(tracker.observe(&mk(102)), RtpOrder::LateOrDuplicate);
+        assert_eq!(tracker.observe(&mk(103)), RtpOrder::LateOrDuplicate);
+        assert_eq!(tracker.observe(&mk(104)), RtpOrder::InOrder);
     }
 }

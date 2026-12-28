@@ -117,6 +117,7 @@ struct MirrorApp {
     fps: u32,
     volume_bp: u32,
     mouse_down: bool,
+    last_mouse_move: Option<std::time::Instant>,
     show_apps_drawer: bool,
     recent_apps: Vec<PluginPhoneApp>,
     stage_bounds: Arc<std::sync::Mutex<Bounds<Pixels>>>,
@@ -182,6 +183,7 @@ impl MirrorApp {
                 fps: 60,
                 volume_bp: 6000,
                 mouse_down: false,
+                last_mouse_move: None,
                 show_apps_drawer: false,
                 recent_apps: vec![
                     PluginPhoneApp {
@@ -257,6 +259,7 @@ impl MirrorApp {
             fps: 0,
             volume_bp: 5000,
             mouse_down: false,
+            last_mouse_move: None,
             show_apps_drawer: false,
             recent_apps: Vec::new(),
             stage_bounds,
@@ -476,13 +479,27 @@ impl MirrorApp {
 
 impl Render for MirrorApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (rw, rh) = self.phone_canvas_size();
+        if let Some(ref rt) = self.runtime {
+            let vp = window.viewport_size();
+            let scale = window.scale_factor().max(1.0);
+            let stage_h = (f32::from(vp.height) - 88.0).max(320.0);
+            let stage_w = f32::from(vp.width).max(320.0);
+            let aspect = (rw.max(1) as f32) / (rh.max(1) as f32);
+            let drawn_max = if rh >= rw {
+                stage_h.min(stage_w / aspect)
+            } else {
+                stage_w.min(stage_h * aspect)
+            };
+            let phys_max = (drawn_max * scale).round() as u32;
+            rt.set_target_max_dim(phys_max);
+        }
         let pal = MirrorPalette::build(self.is_dark, self.accent_rgb);
         let peer_title = self
             .active_peer
             .as_ref()
             .map(|(_, _, n)| n.as_str())
             .unwrap_or("未连接设备");
-        let (rw, rh) = self.phone_canvas_size();
         let live_badge = if self.current_frame.is_some() {
             if self.fps > 0 {
                 format!("{rw}×{rh} · {} FPS", self.fps)
@@ -660,8 +677,12 @@ impl Render for MirrorApp {
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, _cx| {
                 if this.mouse_down
+                    && this
+                        .last_mouse_move
+                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(8))
                     && let Some((x, y)) = this.map_window_point_to_phone(ev.position)
                 {
+                    this.last_mouse_move = Some(std::time::Instant::now());
                     this.send_action(MirrorAction::Mouse {
                         action: 5, // Move
                         x,

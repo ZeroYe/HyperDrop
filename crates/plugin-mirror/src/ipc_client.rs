@@ -2,7 +2,7 @@
 //! and driving the WFD RTSP/RTP + OpenH264 decoding pipeline in background tasks.
 use crate::{
     decoder::{DecodedFrame, VideoPipeline},
-    wfd::{WfdControl, run_wfd_stream},
+    wfd::{TsChunk, WfdControl, run_wfd_stream},
 };
 use anyhow::{Context, Result, anyhow, bail};
 use hyperdrop_plugin_ipc::{
@@ -14,8 +14,8 @@ use std::{
     net::Ipv4Addr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        mpsc::{self, RecvTimeoutError},
     },
     time::{Duration, Instant},
 };
@@ -24,6 +24,10 @@ use tokio::{
     net::TcpStream,
     sync::mpsc as tmpsc,
 };
+
+const TS_CHANNEL_CAPACITY: usize = 4096;
+const VFR_IDLE_FLUSH_TIMEOUT: Duration = Duration::from_millis(20);
+const MAX_DRAIN_CHUNKS_PER_BATCH: usize = 256;
 
 pub enum UiEvent {
     Connected {
@@ -81,6 +85,7 @@ pub struct MirrorRuntimeHandle {
     pub action_tx: tmpsc::Sender<MirrorAction>,
     pub event_rx: mpsc::Receiver<UiEvent>,
     latest_frame: Arc<Mutex<Option<(DecodedFrame, u32)>>>,
+    target_max_dim: Arc<AtomicU32>,
 }
 
 impl MirrorRuntimeHandle {
@@ -89,6 +94,11 @@ impl MirrorRuntimeHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
+    }
+
+    pub fn set_target_max_dim(&self, max_dim_px: u32) {
+        self.target_max_dim
+            .store(max_dim_px.clamp(640, 4096), Ordering::Relaxed);
     }
 
     pub fn send(&self, action: MirrorAction) {
@@ -135,6 +145,8 @@ pub fn spawn_mirror_runtime(
     let (event_tx, event_rx) = mpsc::channel::<UiEvent>();
     let latest_frame: Arc<Mutex<Option<(DecodedFrame, u32)>>> = Arc::new(Mutex::new(None));
     let latest_frame_bg = latest_frame.clone();
+    let target_max_dim = Arc::new(AtomicU32::new(1200));
+    let target_max_dim_bg = target_max_dim.clone();
 
     let emit = {
         let tx = event_tx.clone();
@@ -319,6 +331,7 @@ pub fn spawn_mirror_runtime(
                                         rtsp_port,
                                         ctrl,
                                         latest_frame_bg.clone(),
+                                        target_max_dim_bg.clone(),
                                         event_tx.clone(),
                                         wake.clone(),
                                     );
@@ -370,19 +383,22 @@ pub fn spawn_mirror_runtime(
         action_tx,
         event_rx,
         latest_frame,
+        target_max_dim,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_wfd_and_decoder(
     local_ip: Ipv4Addr,
     peer_ip: Ipv4Addr,
     rtsp_port: u16,
     control: Arc<WfdControl>,
     latest_frame: Arc<Mutex<Option<(DecodedFrame, u32)>>>,
+    target_max_dim: Arc<AtomicU32>,
     event_tx: mpsc::Sender<UiEvent>,
     wake: WakeSignal,
 ) {
-    let (ts_tx, mut ts_rx) = tmpsc::channel::<Vec<u8>>(96);
+    let (ts_tx, ts_rx) = mpsc::sync_channel::<TsChunk>(TS_CHANNEL_CAPACITY);
     let ctrl_net = control.clone();
     let tx_err = event_tx.clone();
     let wake_err = wake.clone();
@@ -396,7 +412,7 @@ fn spawn_wfd_and_decoder(
         }
     });
 
-    // Dedicated OS thread for CPU-bound H.264 decoding so Tokio async I/O never stalls.
+    // Dedicated OS thread for CPU-bound H.264 decoding with VFR 20ms idle flush and burst draining.
     let _ = std::thread::Builder::new()
         .name("hyperdrop-h264-dec".into())
         .spawn(move || {
@@ -411,23 +427,94 @@ fn spawn_wfd_and_decoder(
             let mut fps_window_start = Instant::now();
             let mut fps_frames = 0u32;
             let mut current_fps = 0u32;
+            let mut pending_aus: Vec<Vec<u8>> = Vec::with_capacity(16);
 
-            while let Some(chunk) = ts_rx.blocking_recv() {
+            let mut publish_frame = |frame: DecodedFrame, decoded_count: u32| {
+                fps_frames += decoded_count.max(1);
+                let elapsed = fps_window_start.elapsed();
+                if elapsed >= Duration::from_millis(500) {
+                    current_fps =
+                        ((fps_frames as f64) / elapsed.as_secs_f64()).round() as u32;
+                    fps_frames = 0;
+                    fps_window_start = Instant::now();
+                } else if current_fps == 0 {
+                    current_fps = fps_frames;
+                }
+                *latest_frame.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((frame, current_fps));
+                wake.notify();
+            };
+
+            loop {
                 if control.is_stopped() {
                     break;
                 }
-                if let Some(frame) = pipeline.push_ts(&chunk) {
-                    fps_frames += 1;
-                    let elapsed = fps_window_start.elapsed();
-                    if elapsed >= Duration::from_secs(1) {
-                        current_fps =
-                            ((fps_frames as f64) / elapsed.as_secs_f64()).round() as u32;
-                        fps_frames = 0;
-                        fps_window_start = Instant::now();
+
+                let first_chunk = if pipeline.has_pending_pes() {
+                    match ts_rx.recv_timeout(VFR_IDLE_FLUSH_TIMEOUT) {
+                        Ok(c) => Some(c),
+                        Err(RecvTimeoutError::Timeout) => {
+                            // No new packet arrived for 20ms: flush the final VFR frame immediately!
+                            let max_dim = target_max_dim.load(Ordering::Relaxed);
+                            let res = pipeline.flush_pending(max_dim);
+                            if res.need_keyframe {
+                                control.request_keyframe_auto();
+                            }
+                            if let Some(frame) = res.frame {
+                                publish_frame(frame, res.decoded_count);
+                            }
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
                     }
-                    *latest_frame.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some((frame, current_fps));
-                    wake.notify();
+                } else {
+                    match ts_rx.recv() {
+                        Ok(c) => Some(c),
+                        Err(_) => break,
+                    }
+                };
+
+                let Some(chunk) = first_chunk else {
+                    continue;
+                };
+                if control.is_stopped() {
+                    break;
+                }
+
+                pending_aus.clear();
+                let mut had_discontinuity =
+                    pipeline.push_ts_chunk(&chunk.data, chunk.discontinuity, &mut pending_aus);
+
+                // Drain all already-queued chunks so OpenH264 advances reference frames and
+                // we only run BGRA conversion + GPU upload once for the latest picture.
+                for _ in 0..MAX_DRAIN_CHUNKS_PER_BATCH {
+                    match ts_rx.try_recv() {
+                        Ok(next) => {
+                            if pipeline.push_ts_chunk(
+                                &next.data,
+                                next.discontinuity,
+                                &mut pending_aus,
+                            ) {
+                                had_discontinuity = true;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                if had_discontinuity {
+                    control.request_keyframe_auto();
+                }
+
+                if !pending_aus.is_empty() {
+                    let max_dim = target_max_dim.load(Ordering::Relaxed);
+                    let res = pipeline.decode_access_units(&pending_aus, max_dim);
+                    if res.need_keyframe {
+                        control.request_keyframe_auto();
+                    }
+                    if let Some(frame) = res.frame {
+                        publish_frame(frame, res.decoded_count);
+                    }
                 }
             }
         });
