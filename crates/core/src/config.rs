@@ -108,6 +108,8 @@ pub struct AppConfig {
     pub auto_download_updates: bool,
     #[serde(default)]
     pub last_update_check_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_token: Option<String>,
     pub setup_completed: bool,
     pub device_name: String,
     pub settings_window_pos: Option<[f32; 2]>,
@@ -147,6 +149,7 @@ impl Default for AppConfig {
             auto_check_updates: true,
             auto_download_updates: true,
             last_update_check_secs: None,
+            github_token: None,
             setup_completed: true,
             device_name: host,
             settings_window_pos: None,
@@ -222,6 +225,7 @@ mod tests {
         assert!(cfg.auto_check_updates);
         assert!(cfg.auto_download_updates);
         assert_eq!(cfg.last_update_check_secs, None);
+        assert_eq!(cfg.github_token, None);
         assert_eq!(cfg.device_name, "TestPC");
     }
 
@@ -250,6 +254,7 @@ mod tests {
         cfg.auto_check_updates = false;
         cfg.auto_download_updates = false;
         cfg.last_update_check_secs = Some(1_766_800_000);
+        cfg.github_token = Some("github_pat_demo123".into());
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(json.contains("\"dark\""));
         assert!(json.contains("\"indigo\""));
@@ -263,5 +268,6 @@ mod tests {
         assert!(!decoded.auto_check_updates);
         assert!(!decoded.auto_download_updates);
         assert_eq!(decoded.last_update_check_secs, Some(1_766_800_000));
+        assert_eq!(decoded.github_token.as_deref(), Some("github_pat_demo123"));
     }
 }

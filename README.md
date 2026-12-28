@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ZeroYe/HyperDrop/releases/latest"><strong>下载最新 Release (v1.0.3)</strong></a> ·
+  <a href="https://github.com/ZeroYe/HyperDrop/releases/latest"><strong>下载最新 Release (v1.0.4)</strong></a> ·
   <a href="#核心特性">核心特性</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#架构与性能">架构与性能</a> ·
@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 1.0.3" src="https://img.shields.io/badge/Version-v1.0.3-2563EB">
+  <img alt="Version 1.0.4" src="https://img.shields.io/badge/Version-v1.0.4-2563EB">
   <img alt="Platform Windows x64" src="https://img.shields.io/badge/Platform-Windows%20x64-0078D4">
   <img alt="UI GPUI" src="https://img.shields.io/badge/UI-GPUI%20%2B%20gpui--kit-0F766E">
   <img alt="Peak Speed 60+ MB/s" src="https://img.shields.io/badge/Speed-60%2B%20MB%2Fs-F59E0B">
@@ -49,7 +49,7 @@
   - **云端设备管理**：持久化稳定设备 ID，在「小米账号」页可直接查看与一键清理重复的云端电脑记录；
   - **异步日志诊断**：毫秒级后台分析与隐私脱敏报告导出，支持切换「本次运行 / 全部日志」。
 - **应用内自动检查与无缝更新**：
-  - 在 **「常规设置」** 与 **「关于」** 页内置「更新」卡片，支持手动检查、每 24 小时后台静默检查 GitHub Releases，以及自动流式下载与 `SHA256SUMS.txt` 严格校验；
+  - 在 **「常规设置」** 与 **「关于」** 页内置「更新」卡片，默认采用免 API 限流的 GitHub 重定向通道每 24 小时静默检查更新，并支持可选本地 GitHub Token（5000 次/小时）与 `SHA256SUMS.txt` 严格校验；
   - 支持下次启动时无感替换或点击 **「立即重启更新」** 原地原子升级（含 `.old` 备份回滚与受保护目录 UAC 按需提权）。
 
 ---
@@ -58,7 +58,7 @@
 
 ### 1. 下载运行（Windows 10 / 11 x64）
 
-前往 [**GitHub Releases**](https://github.com/ZeroYe/HyperDrop/releases/latest) 下载 `HyperDrop-v1.0.3-win64.zip`（或单文件 `hyperdrop.exe`），解压到固定目录后双击运行 `hyperdrop.exe`：
+前往 [**GitHub Releases**](https://github.com/ZeroYe/HyperDrop/releases/latest) 下载 `HyperDrop-v1.0.4-win64.zip`（或单文件 `hyperdrop.exe`），解压到固定目录后双击运行 `hyperdrop.exe`：
 
 1. **放行防火墙（推荐首次点击一次）**：打开左侧 **「诊断与日志」** 或 **「传输与剪贴板」** → 点击 **「一键放行防火墙（自动提权）」** → 在系统 UAC 弹窗点击「是」。
 2. **扫码登录**：打开左侧 **「小米账号」** → 使用同一小米账号的手机或平板扫码登录。
@@ -78,7 +78,7 @@ cargo build --release --target x86_64-pc-windows-msvc
 可选使用打包脚本生成便携发布压缩包与校验文件：
 
 ```powershell
-pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Version 1.0.3
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Version 1.0.4
 ```
 
 ---

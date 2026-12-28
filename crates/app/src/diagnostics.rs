@@ -154,6 +154,9 @@ pub fn redact_sensitive(input: &str) -> String {
     // Redact common key=value or JSON token fields (never leak credentials/IPC tokens).
     for key in [
         "token",
+        "github_token",
+        "Authorization",
+        "authorization",
         "auth",
         "serviceToken",
         "passToken",
@@ -165,7 +168,27 @@ pub fn redact_sensitive(input: &str) -> String {
     ] {
         s = redact_kv(&s, key);
     }
+    for prefix in ["github_pat_", "ghp_", "gho_", "ghu_", "ghs_"] {
+        s = redact_prefixed_secret(&s, prefix);
+    }
     redact_public_ipv4(&s)
+}
+
+fn redact_prefixed_secret(input: &str, prefix: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(prefix) {
+        out.push_str(&rest[..pos]);
+        out.push_str("<redacted>");
+        let after = &rest[pos + prefix.len()..];
+        let skip = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        rest = &after[skip..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn is_local_or_bench_ipv4(ip: std::net::Ipv4Addr) -> bool {
@@ -929,7 +952,7 @@ mod tests {
 
     #[test]
     fn redacts_usernames_and_secrets_in_feedback_report() {
-        let raw = r#"path=C:\Users\alice\AppData\Local\logs\daemon.log /home/bob/data token=secret999 {"auth":"topsecret123","serviceToken": "tokabc"} passToken=xyz"#;
+        let raw = r#"path=C:\Users\alice\AppData\Local\logs\daemon.log /home/bob/data token=secret999 {"auth":"topsecret123","serviceToken": "tokabc","github_token":"ghp_SecretToken123456"} passToken=xyz github_pat_11ABCDEF_secret"#;
         let masked = redact_sensitive(raw);
         assert!(!masked.contains("alice"));
         assert!(!masked.contains("bob"));
@@ -937,6 +960,8 @@ mod tests {
         assert!(!masked.contains("topsecret123"));
         assert!(!masked.contains("tokabc"));
         assert!(!masked.contains("xyz"));
+        assert!(!masked.contains("SecretToken123456"));
+        assert!(!masked.contains("11ABCDEF_secret"));
         assert!(masked.contains(r"C:\Users\***\AppData"));
         assert!(masked.contains("/home/***/data"));
     }

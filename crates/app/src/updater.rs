@@ -21,9 +21,12 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+pub const REPO_SLUG: &str = "ZeroYe/HyperDrop";
 pub const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/ZeroYe/HyperDrop/releases/latest";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/ZeroYe/HyperDrop/releases/latest";
+pub const GITHUB_TOKENS_URL: &str = "https://github.com/settings/personal-access-tokens/new";
+pub const GITHUB_TOKEN_ENV: &str = "HYPERDROP_GITHUB_TOKEN";
 pub const TARGET_ASSET_NAME: &str = "hyperdrop.exe";
 pub const CHECKSUM_ASSET_NAME: &str = "SHA256SUMS.txt";
 pub const AUTO_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
@@ -31,6 +34,32 @@ const MAX_UPDATE_BYTES: u64 = 200 * 1024 * 1024;
 const STAGED_EXE_NAME: &str = "pending-hyperdrop.exe";
 const STAGED_PART_NAME: &str = "pending-hyperdrop.exe.part";
 const STAGED_MANIFEST_NAME: &str = "pending-update.json";
+
+pub fn normalize_github_token(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+pub fn has_env_github_token() -> bool {
+    std::env::var(GITHUB_TOKEN_ENV)
+        .ok()
+        .as_deref()
+        .and_then(|v| normalize_github_token(Some(v)))
+        .is_some()
+}
+
+pub fn resolve_github_token(configured: Option<&str>) -> Option<String> {
+    if let Some(tok) = normalize_github_token(configured) {
+        return Some(tok);
+    }
+    std::env::var(GITHUB_TOKEN_ENV)
+        .ok()
+        .as_deref()
+        .and_then(|v| normalize_github_token(Some(v)))
+}
 
 pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -268,6 +297,63 @@ pub fn summarize_release_notes(body: &str) -> String {
     lines.join("\n")
 }
 
+/// Extract the release tag from a GitHub release redirect URL or path, e.g.
+/// `https://github.com/ZeroYe/HyperDrop/releases/tag/v1.0.3` -> `Some("v1.0.3")`.
+pub fn extract_tag_from_release_url(url_or_path: &str) -> Option<String> {
+    let trimmed = url_or_path.trim();
+    if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        && !is_trusted_github_url(trimmed)
+    {
+        return None;
+    }
+    let marker = "/releases/tag/";
+    let idx = trimmed.find(marker)?;
+    let rest = &trimmed[idx + marker.len()..];
+    let tag = rest.split(['/', '?', '#']).next()?.trim();
+    if tag.is_empty()
+        || tag == "latest"
+        || tag.contains("..")
+        || tag.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some(tag.to_string())
+}
+
+/// Extract only the section matching `tag` (e.g. `## v1.0.3 ...`) from `CHANGELOG.md`.
+pub fn extract_changelog_section(changelog: &str, tag: &str) -> String {
+    let clean = tag.trim().trim_start_matches(['v', 'V']);
+    let mut in_section = false;
+    let mut out = Vec::new();
+    for line in changelog.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("## ") {
+            if in_section {
+                break;
+            }
+            let heading_ver = rest
+                .trim()
+                .trim_start_matches(['v', 'V'])
+                .split(|c: char| c.is_whitespace() || c == '(')
+                .next()
+                .unwrap_or("");
+            if heading_ver.eq_ignore_ascii_case(clean) {
+                in_section = true;
+            }
+            continue;
+        }
+        if in_section {
+            out.push(line);
+        }
+    }
+    out.join("\n")
+}
+
+#[derive(Deserialize)]
+struct GithubWebRelease {
+    tag_name: String,
+}
+
 fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent(format!("HyperDrop/{}", current_version()))
@@ -277,19 +363,180 @@ fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
         .context("create HTTP client for updater")
 }
 
-/// Query GitHub Releases Latest API and return `Some(ReleaseInfo)` when a newer
-/// verified Windows release is available.
-pub async fn check_latest_release(current_ver: &str) -> Result<Option<ReleaseInfo>> {
-    let client = build_http_client(20)?;
+fn build_no_redirect_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(format!("HyperDrop/{}", current_version()))
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .context("create no-redirect HTTP client for updater")
+}
+
+/// Resolve the latest stable release tag using `github.com/.../releases/latest`
+/// without hitting `api.github.com`'s strict 60 req/hr unauthenticated IP rate limit.
+async fn resolve_latest_tag_via_web(
+    no_redirect_client: &reqwest::Client,
+    client: &reqwest::Client,
+) -> Result<String> {
+    // 1. Lightweight 0-byte HEAD redirect: `Location: https://github.com/.../releases/tag/vX.Y.Z`
+    if let Ok(resp) = no_redirect_client.head(RELEASES_PAGE_URL).send().await
+        && resp.status().is_redirection()
+        && let Some(loc) = resp.headers().get(reqwest::header::LOCATION)
+        && let Ok(loc_str) = loc.to_str()
+        && let Some(tag) = extract_tag_from_release_url(loc_str)
+    {
+        return Ok(tag);
+    }
+
+    // 2. Fallback: GET `/releases/latest` with `Accept: application/json` (still zero API quota).
     let resp = client
-        .get(LATEST_RELEASE_API)
-        .header("Accept", "application/vnd.github+json")
+        .get(RELEASES_PAGE_URL)
+        .header("Accept", "application/json")
         .send()
         .await
         .context("无法连接 GitHub 检查更新，请检查网络或代理设置")?;
 
+    if let Some(tag) = extract_tag_from_release_url(resp.url().as_str()) {
+        return Ok(tag);
+    }
+
     if !resp.status().is_success() {
-        bail!("GitHub 更新接口返回异常状态（HTTP {}）", resp.status().as_u16());
+        bail!("GitHub 更新页面返回异常状态（HTTP {}）", resp.status().as_u16());
+    }
+
+    let web_rel: GithubWebRelease = resp
+        .json()
+        .await
+        .context("解析 GitHub 最新版本标签失败")?;
+    let tag = web_rel.tag_name.trim().to_string();
+    if tag.is_empty() {
+        bail!("GitHub 未返回有效版本标签");
+    }
+    Ok(tag)
+}
+
+async fn check_latest_release_via_web(
+    no_redirect_client: &reqwest::Client,
+    client: &reqwest::Client,
+    current_ver: &str,
+) -> Result<Option<ReleaseInfo>> {
+    let tag = resolve_latest_tag_via_web(no_redirect_client, client).await?;
+    let clean_ver = tag.trim().trim_start_matches(['v', 'V']).to_string();
+    if !is_newer_version(&clean_ver, current_ver) {
+        return Ok(None);
+    }
+
+    let release_url = format!("https://github.com/{REPO_SLUG}/releases/tag/{tag}");
+    let download_url =
+        format!("https://github.com/{REPO_SLUG}/releases/download/{tag}/{TARGET_ASSET_NAME}");
+    let sums_url =
+        format!("https://github.com/{REPO_SLUG}/releases/download/{tag}/{CHECKSUM_ASSET_NAME}");
+
+    if !is_trusted_github_url(&download_url) || !is_trusted_github_url(&sums_url) {
+        bail!("更新下载地址不受信任，已拒绝自动下载");
+    }
+
+    let sums_resp = client
+        .get(&sums_url)
+        .send()
+        .await
+        .context("下载 SHA-256 校验文件失败")?;
+    if sums_resp.status() == reqwest::StatusCode::NOT_FOUND {
+        bail!(
+            "新版本 {} 正在构建或尚未上传 {} 校验文件，请稍后重试",
+            tag,
+            CHECKSUM_ASSET_NAME
+        );
+    }
+    let sums_text = sums_resp
+        .error_for_status()
+        .context("读取 SHA-256 校验文件失败")?
+        .text()
+        .await
+        .context("解码 SHA-256 校验文件失败")?;
+
+    let expected_sha256 = parse_sha256_for_asset(&sums_text, TARGET_ASSET_NAME).ok_or_else(|| {
+        anyhow!(
+            "{} 中未找到 {} 的 SHA-256 校验值",
+            CHECKSUM_ASSET_NAME,
+            TARGET_ASSET_NAME
+        )
+    })?;
+
+    // Best-effort HEAD probe to verify executable presence and obtain total byte size.
+    let mut asset_size = 0u64;
+    if let Ok(head_resp) = client.head(&download_url).send().await {
+        if head_resp.status() == reqwest::StatusCode::NOT_FOUND {
+            bail!(
+                "新版本 {} 尚未上传 {} 安装包，请稍后重试",
+                tag,
+                TARGET_ASSET_NAME
+            );
+        }
+        if head_resp.status().is_success() {
+            asset_size = head_resp.content_length().unwrap_or(0);
+        }
+    }
+
+    // Best-effort changelog fetch from raw.githubusercontent.com (also zero API quota).
+    let changelog_url = format!("https://raw.githubusercontent.com/{REPO_SLUG}/{tag}/CHANGELOG.md");
+    let notes = match client
+        .get(&changelog_url)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r
+            .text()
+            .await
+            .ok()
+            .map(|text| summarize_release_notes(&extract_changelog_section(&text, &tag)))
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+
+    Ok(Some(ReleaseInfo {
+        version: clean_ver,
+        tag,
+        release_url,
+        notes,
+        download_url,
+        asset_size,
+        expected_sha256,
+    }))
+}
+
+async fn check_latest_release_via_api(
+    client: &reqwest::Client,
+    current_ver: &str,
+    github_token: Option<&str>,
+) -> Result<Option<ReleaseInfo>> {
+    let mut req = client
+        .get(LATEST_RELEASE_API)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    if let Some(tok) = github_token {
+        req = req.header("Authorization", format!("Bearer {tok}"));
+    }
+    let resp = req
+        .send()
+        .await
+        .context("无法连接 GitHub 检查更新，请检查网络或代理设置")?;
+
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED && github_token.is_some() {
+        bail!("GitHub Token 无效或已过期（HTTP 401），请检查或清空 Token 后重试");
+    }
+    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        bail!(
+            "GitHub 接口限流（HTTP {}），请稍后重试、配置 GitHub Token 或点击手动下载",
+            status.as_u16()
+        );
+    }
+    if !status.is_success() {
+        bail!("GitHub 更新接口返回异常状态（HTTP {}）", status.as_u16());
     }
 
     let release: GithubRelease = resp
@@ -301,7 +548,11 @@ pub async fn check_latest_release(current_ver: &str) -> Result<Option<ReleaseInf
         return Ok(None);
     }
 
-    let clean_ver = release.tag_name.trim().trim_start_matches(['v', 'V']).to_string();
+    let clean_ver = release
+        .tag_name
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string();
     if !is_newer_version(&clean_ver, current_ver) {
         return Ok(None);
     }
@@ -310,7 +561,13 @@ pub async fn check_latest_release(current_ver: &str) -> Result<Option<ReleaseInf
         .assets
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case(TARGET_ASSET_NAME))
-        .ok_or_else(|| anyhow!("新版本 {} 尚未上传 {} 安装包，请稍后重试", release.tag_name, TARGET_ASSET_NAME))?;
+        .ok_or_else(|| {
+            anyhow!(
+                "新版本 {} 尚未上传 {} 安装包，请稍后重试",
+                release.tag_name,
+                TARGET_ASSET_NAME
+            )
+        })?;
 
     if !is_trusted_github_url(&exe_asset.browser_download_url) {
         bail!("更新下载地址不受信任，已拒绝自动下载");
@@ -320,7 +577,13 @@ pub async fn check_latest_release(current_ver: &str) -> Result<Option<ReleaseInf
         .assets
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case(CHECKSUM_ASSET_NAME))
-        .ok_or_else(|| anyhow!("新版本 {} 缺少 {} 校验文件，已取消自动更新", release.tag_name, CHECKSUM_ASSET_NAME))?;
+        .ok_or_else(|| {
+            anyhow!(
+                "新版本 {} 缺少 {} 校验文件，已取消自动更新",
+                release.tag_name,
+                CHECKSUM_ASSET_NAME
+            )
+        })?;
 
     if !is_trusted_github_url(&sums_asset.browser_download_url) {
         bail!("校验文件地址不受信任，已拒绝自动更新");
@@ -337,8 +600,13 @@ pub async fn check_latest_release(current_ver: &str) -> Result<Option<ReleaseInf
         .await
         .context("解码 SHA-256 校验文件失败")?;
 
-    let expected_sha256 = parse_sha256_for_asset(&sums_text, TARGET_ASSET_NAME)
-        .ok_or_else(|| anyhow!("{} 中未找到 {} 的 SHA-256 校验值", CHECKSUM_ASSET_NAME, TARGET_ASSET_NAME))?;
+    let expected_sha256 = parse_sha256_for_asset(&sums_text, TARGET_ASSET_NAME).ok_or_else(|| {
+        anyhow!(
+            "{} 中未找到 {} 的 SHA-256 校验值",
+            CHECKSUM_ASSET_NAME,
+            TARGET_ASSET_NAME
+        )
+    })?;
 
     Ok(Some(ReleaseInfo {
         version: clean_ver,
@@ -353,6 +621,54 @@ pub async fn check_latest_release(current_ver: &str) -> Result<Option<ReleaseInf
         asset_size: exe_asset.size,
         expected_sha256,
     }))
+}
+
+/// Check GitHub Releases for a newer verified Windows release.
+/// - Without a GitHub token: prefers GitHub's rate-limit-free `/releases/latest` web redirect &
+///   assets (immune to `api.github.com`'s 60 req/hr shared-IP HTTP 403 limit), falling back to API.
+/// - With a configured or `HYPERDROP_GITHUB_TOKEN` PAT: uses authenticated GitHub API (5,000 req/hr)
+///   directly and falls back to the rate-limit-free web path unless the token itself is invalid (401).
+pub async fn check_latest_release(
+    current_ver: &str,
+    configured_token: Option<&str>,
+) -> Result<Option<ReleaseInfo>> {
+    let client = build_http_client(20)?;
+    let no_redirect_client = build_no_redirect_http_client(20)?;
+    if let Some(token) = resolve_github_token(configured_token) {
+        match check_latest_release_via_api(&client, current_ver, Some(&token)).await {
+            Ok(res) => return Ok(res),
+            Err(api_err) => {
+                let msg = format!("{api_err:#}");
+                if msg.contains("HTTP 401") {
+                    return Err(api_err);
+                }
+                tracing::warn!(
+                    "[updater] authenticated GitHub API check failed ({msg}); falling back to rate-limit-free web check"
+                );
+                return check_latest_release_via_web(&no_redirect_client, &client, current_ver)
+                    .await
+                    .map_err(|web_err| {
+                        tracing::warn!("[updater] web release fallback also failed: {web_err:#}");
+                        api_err
+                    });
+            }
+        }
+    }
+
+    match check_latest_release_via_web(&no_redirect_client, &client, current_ver).await {
+        Ok(res) => Ok(res),
+        Err(web_err) => {
+            tracing::warn!(
+                "[updater] rate-limit-free web release check failed ({web_err:#}); falling back to GitHub API"
+            );
+            check_latest_release_via_api(&client, current_ver, None)
+                .await
+                .map_err(|api_err| {
+                    tracing::warn!("[updater] GitHub API fallback also failed: {api_err:#}");
+                    web_err
+                })
+        }
+    }
 }
 
 pub fn sha256_file(path: &Path) -> Result<String> {
@@ -921,5 +1237,53 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), new_bytes);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extracts_tag_from_github_release_urls_and_rejects_untrusted() {
+        assert_eq!(
+            extract_tag_from_release_url("https://github.com/ZeroYe/HyperDrop/releases/tag/v1.0.3")
+                .as_deref(),
+            Some("v1.0.3")
+        );
+        assert_eq!(
+            extract_tag_from_release_url("/ZeroYe/HyperDrop/releases/tag/v1.0.3?foo=1").as_deref(),
+            Some("v1.0.3")
+        );
+        assert_eq!(
+            extract_tag_from_release_url("https://evil.example/ZeroYe/HyperDrop/releases/tag/v1.0.3"),
+            None
+        );
+        assert_eq!(
+            extract_tag_from_release_url("https://github.com/ZeroYe/HyperDrop/releases/tag/latest"),
+            None
+        );
+        assert_eq!(
+            extract_tag_from_release_url("https://github.com/ZeroYe/HyperDrop/releases/tag/.."),
+            None
+        );
+    }
+
+    #[test]
+    fn extracts_only_matching_changelog_section() {
+        let log = "# Changelog\n\n## v1.0.3 (2026-12-27)\n\n### 功能增强\n- 新增实时速率\n\n## v1.0.2 (2026-12-27)\n\n### 新增功能\n- 应用内更新\n";
+        let sec = extract_changelog_section(log, "v1.0.3");
+        let summary = summarize_release_notes(&sec);
+        assert!(summary.contains("新增实时速率"));
+        assert!(!summary.contains("应用内更新"));
+    }
+
+    #[test]
+    fn normalizes_github_token_trims_and_rejects_control_chars() {
+        assert_eq!(normalize_github_token(None), None);
+        assert_eq!(normalize_github_token(Some("   ")), None);
+        assert_eq!(
+            normalize_github_token(Some("  ghp_abc123XYZ  ")).as_deref(),
+            Some("ghp_abc123XYZ")
+        );
+        assert_eq!(
+            normalize_github_token(Some("github_pat_11AA\r\nX-Inject: 1")),
+            None
+        );
     }
 }

@@ -173,6 +173,7 @@ pub struct HyperDropApp {
     pub(crate) data_dir: PathBuf,
     pub(crate) device_name_input: Entity<InputState>,
     pub(crate) path_input: Entity<InputState>,
+    pub(crate) github_token_input: Entity<InputState>,
     pub(crate) dir_presets: Vec<(&'static str, PathBuf)>,
     pub(crate) dir_exists: bool,
     _window_visible: Arc<AtomicBool>,
@@ -218,6 +219,14 @@ impl HyperDropApp {
                 .default_value(initial_path)
         });
 
+        let initial_github_token = config.github_token.clone().unwrap_or_default();
+        let github_token_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("可选：填写只读 PAT（ghp_... / github_pat_...）")
+                .default_value(initial_github_token)
+        });
+
         let mut subscriptions = vec![
             cx.subscribe_in(&device_name_input, window, {
                 let input = device_name_input.clone();
@@ -247,6 +256,29 @@ impl HyperDropApp {
                     InputEvent::Blur | InputEvent::PressEnter { .. } => {
                         this.save_config();
                         cx.notify();
+                    }
+                    _ => {}
+                }
+            }),
+            cx.subscribe_in(&github_token_input, window, {
+                let input = github_token_input.clone();
+                move |this, _, ev: &InputEvent, _window, cx| match ev {
+                    InputEvent::Change => {
+                        let val = input.read(cx).value().to_string();
+                        let next = crate::updater::normalize_github_token(Some(val.as_str()));
+                        let cleared = this.config.github_token.is_some() && next.is_none();
+                        this.config.github_token = next;
+                        if cleared {
+                            this.save_config();
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::Blur => {
+                        this.save_config();
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        this.save_github_token_and_check(cx);
                     }
                     _ => {}
                 }
@@ -455,6 +487,7 @@ impl HyperDropApp {
             data_dir,
             device_name_input,
             path_input,
+            github_token_input,
             dir_presets,
             dir_exists,
             _window_visible: window_visible,
@@ -604,6 +637,7 @@ impl HyperDropApp {
                     || self.config.card_radius != cfg.card_radius;
                 let dir_changed = self.config.receive_dir != cfg.receive_dir;
                 let name_changed = self.config.device_name != cfg.device_name;
+                let token_changed = self.config.github_token != cfg.github_token;
                 self.config = cfg;
                 self.dir_exists = self.config.receive_dir.exists();
                 if appearance_changed {
@@ -625,6 +659,12 @@ impl HyperDropApp {
                     let name = self.config.device_name.clone();
                     self.device_name_input.update(cx, |s, cx| {
                         s.set_value(name, window, cx);
+                    });
+                }
+                if token_changed {
+                    let token = self.config.github_token.clone().unwrap_or_default();
+                    self.github_token_input.update(cx, |s, cx| {
+                        s.set_value(token, window, cx);
                     });
                 }
                 if let Some(t) = &self.tray {
@@ -1227,6 +1267,13 @@ impl HyperDropApp {
         )
     }
 
+    pub(crate) fn save_github_token_and_check(&mut self, cx: &mut Context<Self>) {
+        let raw = self.github_token_input.read(cx).value().to_string();
+        self.config.github_token = crate::updater::normalize_github_token(Some(raw.as_str()));
+        self.save_config();
+        self.check_for_updates(cx);
+    }
+
     pub(crate) fn check_for_updates(&mut self, cx: &mut Context<Self>) {
         if matches!(
             self.update.phase,
@@ -1235,6 +1282,12 @@ impl HyperDropApp {
                 | crate::updater::UpdatePhase::Applying
         ) {
             return;
+        }
+        let raw_token = self.github_token_input.read(cx).value().to_string();
+        let normalized_token = crate::updater::normalize_github_token(Some(raw_token.as_str()));
+        if self.config.github_token != normalized_token {
+            self.config.github_token = normalized_token;
+            self.save_config();
         }
         if self.preview_mode {
             let now = crate::updater::now_unix_secs();

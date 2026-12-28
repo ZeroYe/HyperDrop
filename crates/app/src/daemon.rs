@@ -1523,6 +1523,9 @@ where
                                         let ad_now = !g.auto_download_updates && new_cfg.auto_download_updates;
                                         // Preserve latest window positions & update check timestamp owned by
                                         // daemon so concurrent GUI edits never clobber them.
+                                        new_cfg.github_token = crate::updater::normalize_github_token(
+                                            new_cfg.github_token.as_deref(),
+                                        );
                                         new_cfg.settings_window_pos = g.settings_window_pos.or(new_cfg.settings_window_pos);
                                         new_cfg.send_window_pos = g.send_window_pos.or(new_cfg.send_window_pos);
                                         new_cfg.last_update_check_secs =
@@ -1824,7 +1827,8 @@ fn spawn_update_check<F>(
         }
 
         let current_ver = crate::updater::current_version();
-        match crate::updater::check_latest_release(current_ver).await {
+        let github_token = lock_unpoisoned(&cfg).github_token.clone();
+        match crate::updater::check_latest_release(current_ver, github_token.as_deref()).await {
             Ok(maybe_release) => {
                 let now = crate::updater::now_unix_secs();
                 let (saved_cfg, auto_download) = {

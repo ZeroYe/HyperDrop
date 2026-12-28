@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.0.4 (2026-12-28)
+
+### 修复与增强
+- **彻底解决应用内检查更新触发 GitHub API `HTTP 403` 限流问题**：
+  - 默认更新检查切换为**免 API 配额的 GitHub Web 重定向通道**（通过 `github.com/ZeroYe/HyperDrop/releases/latest` 的 0 字节 `HEAD` 302 重定向与 JSON 响应获取最新版本标签，再直接校验 `SHA256SUMS.txt` 并拉取对应版本更新日志），即使使用共享代理/VPN 出口 IP 也不会触发 `api.github.com` 每小时 60 次的限流。
+  - 新增可选的本地 **「GitHub Token（可选）」** 配置（位于「常规设置」与「关于」页的「更新」卡片，同时支持 `HYPERDROP_GITHUB_TOKEN` 环境变量）：
+    - 输入框默认密码掩码显示并支持显示/隐藏切换与一键清空，仅保存在本机配置文件中，绝不上传或泄露至诊断日志（已在日志脱敏器中同步加入 `ghp_` / `github_pat_` 等 Token 前缀掩码）；
+    - 填写公开只读 PAT 后自动以 `Authorization: Bearer` 方式请求 GitHub API（限额由 60 次/小时提升至 5,000 次/小时），并在网络或接口异常时自动回退免限流 Web 通道。
+
 ## v1.0.3 (2026-12-27)
 
 ### 功能增强

@@ -3948,7 +3948,7 @@ dependencies = [
 
 [[package]]
 name = "hyperdrop"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -3978,7 +3978,7 @@ dependencies = [
 
 [[package]]
 name = "hyperdrop-core"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4018,7 +4018,7 @@ dependencies = [
 
 [[package]]
 name = "hyperdrop-proto"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "aes-gcm",
  "anyhow",

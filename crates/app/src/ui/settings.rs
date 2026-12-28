@@ -2107,6 +2107,135 @@ fn render_update_card(
         );
     }
 
+    let has_cfg_token = app.config.github_token.is_some();
+    let has_env_token = crate::updater::has_env_github_token();
+    let (token_badge_label, token_badge_bg, token_badge_fg) = if has_cfg_token {
+        ("已配置 · 5000 次/小时", pal.green_soft, pal.green_text)
+    } else if has_env_token {
+        ("环境变量已启用", pal.green_soft, pal.green_text)
+    } else {
+        ("默认免限流", pal.accent_soft, pal.accent)
+    };
+    let token_busy = matches!(
+        upd.phase,
+        UpdatePhase::Checking | UpdatePhase::Downloading | UpdatePhase::Applying
+    );
+
+    let github_token_row = v_flex()
+        .w_full()
+        .px(px(14.0))
+        .py(px(12.0))
+        .gap(px(8.0))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_semibold()
+                                .text_color(pal.text_primary)
+                                .child("GitHub Token（可选）"),
+                        )
+                        .child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(1.5))
+                                .rounded_full()
+                                .bg(token_badge_bg)
+                                .text_size(px(10.5))
+                                .font_semibold()
+                                .text_color(token_badge_fg)
+                                .child(token_badge_label),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(gpui_kit::SharedString::from(format!(
+                            "{id_prefix}-upd-get-token"
+                        )))
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .whitespace_nowrap()
+                        .text_size(px(11.0))
+                        .font_semibold()
+                        .text_color(pal.accent)
+                        .hover(move |s| s.bg(pal.accent_soft))
+                        .on_click(|_, _, cx| {
+                            cx.open_url(crate::updater::GITHUB_TOKENS_URL);
+                        })
+                        .child("申请只读 Token"),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(pal.text_muted)
+                .child(
+                    "默认已采用免限流方式检查更新；如配置公开只读 PAT（仅保存在本机），可将 GitHub API 限额提升至 5000 次/小时。",
+                ),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            Input::new(&app.github_token_input)
+                                .mask_toggle()
+                                .cleanable(true),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(gpui_kit::SharedString::from(format!(
+                            "{id_prefix}-upd-save-token"
+                        )))
+                        .flex_shrink_0()
+                        .h(px(32.0))
+                        .px(px(12.0))
+                        .rounded(px(8.0))
+                        .bg(if token_busy { pal.card_subtle } else { pal.card_bg })
+                        .border_1()
+                        .border_color(if token_busy { pal.divider } else { pal.border })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(!token_busy, |el| {
+                            el.cursor_pointer()
+                                .shadow_xs()
+                                .hover(move |s| s.bg(pal.card_hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_github_token_and_check(cx);
+                                }))
+                        })
+                        .whitespace_nowrap()
+                        .text_size(px(12.0))
+                        .font_semibold()
+                        .text_color(if token_busy {
+                            pal.text_muted
+                        } else {
+                            pal.text_primary
+                        })
+                        .child("保存并检查"),
+                ),
+        );
+
     setting_card(pal)
         .child(version_row)
         .child(setting_row(
@@ -2128,7 +2257,7 @@ fn render_update_card(
             "自动下载并安装更新",
             "更新会在下次打开 HyperDrop 时生效。",
             pal,
-            false,
+            true,
             Switch::new(gpui_kit::SharedString::from(format!(
                 "{id_prefix}-sw-auto-dl-update"
             )))
@@ -2139,6 +2268,7 @@ fn render_update_card(
                 cx.notify();
             })),
         ))
+        .child(github_token_row)
 }
 
 fn seg_pill(
