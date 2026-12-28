@@ -1,0 +1,16 @@
+[package]
+name = "hyperdrop-plugin-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Shared authenticated loopback IPC protocol and manifest types for HyperDrop extension plugins"
+
+[dependencies]
+hex.workspace = true
+serde.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

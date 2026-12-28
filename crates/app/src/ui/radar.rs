@@ -110,6 +110,8 @@ pub fn render_nearby_header(
     let list_mode = app.config.prefer_list_view;
     let total = app.devices.len();
     let online = app.connected_peers.len();
+    let show_mirror_btn =
+        !app.is_send_window && app.account.is_some() && app.is_mirror_plugin_ready() && total > 0;
 
     h_flex()
         .w_full()
@@ -146,6 +148,37 @@ pub fn render_nearby_header(
             h_flex()
                 .items_center()
                 .gap(px(6.0))
+                .when(show_mirror_btn, |el| {
+                    el.child(
+                        div()
+                            .id(gpui_kit::SharedString::from(format!(
+                                "{id_prefix}-quick-mirror"
+                            )))
+                            .h(px(28.0))
+                            .px(px(9.0))
+                            .rounded(px(8.0))
+                            .bg(pal.accent_soft)
+                            .border_1()
+                            .border_color(pal.accent_border)
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .font_semibold()
+                            .text_color(pal.accent)
+                            .hover(move |s| s.bg(pal.card_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.launch_mirror(None, None, cx);
+                            }))
+                            .child(
+                                theme::icon(AppIcon::MonitorPlay)
+                                    .size(px(12.5))
+                                    .text_color(pal.accent),
+                            )
+                            .child("投屏"),
+                    )
+                })
                 .child(
                     h_flex()
                         .p(px(2.0))
@@ -698,6 +731,11 @@ fn render_device_list_card(
         let dev_send = dev.clone();
         let dev_drop = dev.clone();
         let dev_conn = dev.clone();
+        let dev_mirror = dev.clone();
+        let can_mirror = !app.is_send_window
+            && app.account.is_some()
+            && app.is_mirror_plugin_ready()
+            && (dev.device_type == 1 || dev.device_type == 2);
         let has_queue = !app.send_queue.is_empty();
 
         let send_label = match transfer_info {
@@ -845,6 +883,40 @@ fn render_device_list_card(
                                     cx.notify();
                                 }))
                                 .child("连接"),
+                        )
+                    })
+                    .when(can_mirror, |el| {
+                        el.child(
+                            div()
+                                .id(gpui_kit::SharedString::from(format!(
+                                    "{id_prefix}-list-mirror-{idx}"
+                                )))
+                                .flex_shrink_0()
+                                .h(px(28.0))
+                                .px(px(9.0))
+                                .rounded(px(8.0))
+                                .bg(pal.accent_soft)
+                                .border_1()
+                                .border_color(pal.accent_border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(4.0))
+                                .cursor_pointer()
+                                .whitespace_nowrap()
+                                .text_size(px(11.5))
+                                .font_semibold()
+                                .text_color(pal.accent)
+                                .hover(move |s| s.bg(pal.card_hover))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.launch_mirror(Some(dev_mirror.clone()), None, cx);
+                                }))
+                                .child(
+                                    theme::icon(AppIcon::MonitorPlay)
+                                        .size(px(12.5))
+                                        .text_color(pal.accent),
+                                )
+                                .child("投屏"),
                         )
                     })
                     .child(

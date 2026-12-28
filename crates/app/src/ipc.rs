@@ -80,6 +80,7 @@ pub struct DaemonSnapshot {
     pub session_state: String,
     pub transfer: Option<crate::daemon::TransferSnapshot>,
     pub update: Option<crate::updater::UpdateSnapshot>,
+    pub plugins: Option<crate::plugins::PluginCenterSnapshot>,
     pub logs: std::collections::VecDeque<String>,
 }
 
@@ -96,6 +97,7 @@ impl DaemonSnapshot {
                 self.transfer = t.clone().filter(|s| !s.done);
             }
             DaemonEvent::UpdateStateChanged(u) => self.update = Some(u.clone()),
+            DaemonEvent::PluginsUpdated(p) => self.plugins = Some(p.clone()),
             DaemonEvent::Log(l) => {
                 self.logs.push_back(l.clone());
                 while self.logs.len() > 120 {
@@ -124,6 +126,9 @@ impl DaemonSnapshot {
         }
         if let Some(upd) = &self.update {
             out.push(DaemonEvent::UpdateStateChanged(upd.clone()));
+        }
+        if let Some(plugs) = &self.plugins {
+            out.push(DaemonEvent::PluginsUpdated(plugs.clone()));
         }
         for l in &self.logs {
             out.push(DaemonEvent::Log(l.clone()));

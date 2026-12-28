@@ -8,6 +8,8 @@ mod diagnostics;
 mod firewall;
 mod icon;
 mod ipc;
+mod plugin_host;
+mod plugins;
 mod popup_win32;
 mod shell_menu;
 mod single_instance;
@@ -71,7 +73,7 @@ struct Cli {
     #[arg(long, hide = true)]
     update_relaunch_arg: Vec<String>,
 
-    /// Open the main window directly on a page: home, settings, transfer, account, history, diagnostics, about.
+    /// Open the main window directly on a page: home, plugins, settings, transfer, account, history, diagnostics, about.
     #[arg(long)]
     page: Option<String>,
 
@@ -91,7 +93,7 @@ struct Cli {
     #[arg(long, num_args = 1..)]
     send: Vec<PathBuf>,
 
-    /// Open with synthetic demo preview data (1=Home, 2=Settings, 3=Account, 4=History, 5=Send InApp, 6=Send ContextMenu).
+    /// Open with synthetic demo preview data (1=Home, 2=Settings, 3=Account, 4=History, 5=Send InApp, 6=Send ContextMenu, 7=About, 8=Home Transfer, 9=Send Transfer, 10=Plugins).
     #[arg(long)]
     preview_step: Option<u8>,
 }
@@ -279,6 +281,7 @@ fn main() -> Result<()> {
                 ],
                 mode: SendUiMode::ContextMenu,
             },
+            10 => WindowKind::Main(NavPage::Plugins),
             _ => WindowKind::Main(NavPage::Home),
         };
         return ui::run_gui(config, kind, Some(step), None);

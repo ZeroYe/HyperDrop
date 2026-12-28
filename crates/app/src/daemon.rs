@@ -52,6 +52,17 @@ pub enum DaemonCommand {
     CheckForUpdates,
     DownloadUpdate,
     InstallUpdate,
+    RefreshPlugins,
+    InstallPlugin(String),
+    ImportPluginZip {
+        plugin_id: String,
+        zip_path: PathBuf,
+    },
+    UninstallPlugin(String),
+    LaunchMirror {
+        peer: Option<DeviceEndpoint>,
+        package: Option<String>,
+    },
     StartService,
     Shutdown,
 }
@@ -95,6 +106,7 @@ pub enum DaemonEvent {
     SessionState(String),
     TransferUpdated(Option<TransferSnapshot>),
     UpdateStateChanged(crate::updater::UpdateSnapshot),
+    PluginsUpdated(crate::plugins::PluginCenterSnapshot),
     ClipboardToast {
         direction: String,
         preview: String,
@@ -277,9 +289,25 @@ where
                 let latest_release: Arc<Mutex<Option<crate::updater::ReleaseInfo>>> =
                     Arc::new(Mutex::new(None));
                 let update_busy = Arc::new(AtomicBool::new(false));
+                let initial_catalog = crate::plugins::builtin_catalog();
+                let plugin_catalog = Arc::new(Mutex::new(initial_catalog.clone()));
+                let plugin_state = Arc::new(Mutex::new(
+                    crate::plugins::PluginCenterSnapshot::scan_local(&initial_catalog, None, None),
+                ));
+                let plugin_busy = Arc::new(AtomicBool::new(false));
+                let plugin_host = match crate::plugin_host::spawn_plugin_host(&initial_config).await {
+                    Ok(h) => Some(h),
+                    Err(err) => {
+                        tracing::warn!("failed to start plugin host IPC: {err:#}");
+                        None
+                    }
+                };
                 emit(DaemonEvent::ConfigUpdated(initial_config));
                 emit(DaemonEvent::UpdateStateChanged(
                     lock_unpoisoned(&update_state).clone(),
+                ));
+                emit(DaemonEvent::PluginsUpdated(
+                    lock_unpoisoned(&plugin_state).clone(),
                 ));
                 emit(DaemonEvent::HistoryUpdated(
                     lock_unpoisoned(&history).records.clone(),
@@ -365,6 +393,9 @@ where
                                 Err(_) => tracing::debug!("[cloud] startup updateDevice timed out"),
                             }
                         });
+                        if let Some(ref host) = plugin_host {
+                            host.set_account(Some(acc.clone()));
+                        }
                         active_account = Some((rec, acc));
                     }
                     Ok(None) => emit(DaemonEvent::AccountUpdated(None)),
@@ -376,6 +407,20 @@ where
 
                 let (login_done_tx, mut login_done_rx) =
                     tmpsc::channel::<(AccountRecord, Account)>(4);
+
+                let sync_plugin_host =
+                    |host: &Option<crate::plugin_host::PluginHostHandle>,
+                     devs: &BTreeMap<String, DeviceEndpoint>,
+                     pool: &BTreeMap<PeerKey, ConnectedPeer>| {
+                        if let Some(h) = host {
+                            let dev_list: Vec<DeviceEndpoint> = devs.values().cloned().collect();
+                            let sess_list: Vec<(PeerKey, Session)> = pool
+                                .iter()
+                                .map(|(&k, p)| (k, p.session.clone()))
+                                .collect();
+                            h.sync_devices_and_sessions(dev_list, sess_list);
+                        }
+                    };
 
                 let broadcast_devices =
                     |map: &BTreeMap<String, DeviceEndpoint>, emit_fn: &dyn Fn(DaemonEvent)| {
@@ -517,6 +562,7 @@ where
                             emit(DaemonEvent::Log(format!("设备 {name} 已断开：{reason}")));
                         }
                         broadcast_connected(&sessions, &emit);
+                        sync_plugin_host(&plugin_host, &devices_by_instance, &sessions);
                         mdns_watcher.refresh();
                     }
 
@@ -560,6 +606,7 @@ where
                                         },
                                     );
                                     broadcast_connected(&sessions, &emit);
+                                    sync_plugin_host(&plugin_host, &devices_by_instance, &sessions);
                                 }
                                 Err(err) => {
                                     let attempts = connect_backoff.get(&key).map(|(n, _)| *n + 1).unwrap_or(1);
@@ -600,6 +647,9 @@ where
                                     Err(_) => tracing::debug!("[cloud] post-login updateDevice timed out"),
                                 }
                             });
+                            if let Some(ref host) = plugin_host {
+                                host.set_account(Some(acc.clone()));
+                            }
                             active_account = Some((rec, acc.clone()));
                             connect_backoff.clear();
                             mdns_watcher.refresh();
@@ -638,6 +688,7 @@ where
                                     }
                                     devices_by_instance.insert(ep.instance.clone(), ep.clone());
                                     broadcast_devices(&devices_by_instance, &emit);
+                                    sync_plugin_host(&plugin_host, &devices_by_instance, &sessions);
                                     if service_running
                                         && let Some((_, acc)) = &active_account
                                     {
@@ -667,6 +718,7 @@ where
                                             )));
                                             connect_backoff.remove(&key);
                                             broadcast_devices(&devices_by_instance, &emit);
+                                            sync_plugin_host(&plugin_host, &devices_by_instance, &sessions);
                                         }
                                     }
                                 }
@@ -720,6 +772,7 @@ where
                                     } else {
                                         broadcast_connected(&sessions, &emit);
                                     }
+                                    sync_plugin_host(&plugin_host, &devices_by_instance, &sessions);
                                 }
                             }
                         }
@@ -853,6 +906,10 @@ where
                                         }
                                         let _ = store.remove(&rec.id);
                                     }
+                                    if let Some(ref host) = plugin_host {
+                                        host.set_account(None);
+                                    }
+                                    sync_plugin_host(&plugin_host, &devices_by_instance, &sessions);
                                     emit(DaemonEvent::AccountUpdated(None));
                                     emit(DaemonEvent::CloudPcsUpdated(Vec::new()));
                                     emit(DaemonEvent::ConnectedPeersUpdated(Vec::new()));
@@ -1075,6 +1132,7 @@ where
                                         }
                                     }
                                     broadcast_devices(&devices_by_instance, &emit);
+                                    sync_plugin_host(&plugin_host, &devices_by_instance, &sessions);
                                     if service_running
                                         && let Some((_, acc)) = &active_account
                                     {
@@ -1535,6 +1593,9 @@ where
                                     };
                                     let saved_name = new_cfg.device_name.clone();
                                     let saved_hs = new_cfg.high_speed_transfer;
+                                    if let Some(ref host) = plugin_host {
+                                        host.sync_config(&new_cfg);
+                                    }
                                     emit(DaemonEvent::ConfigUpdated(new_cfg.clone()));
                                     tokio::task::spawn_blocking(move || {
                                         let _ = new_cfg.save();
@@ -1598,6 +1659,7 @@ where
                                         connecting.clear();
                                         connect_backoff.clear();
                                         broadcast_connected(&sessions, &emit);
+                                        sync_plugin_host(&plugin_host, &devices_by_instance, &sessions);
                                         if let Some((_, acc)) = &active_account {
                                             let mut unique: BTreeMap<PeerKey, DeviceEndpoint> = devices_by_instance
                                                 .values()
@@ -1698,6 +1760,9 @@ where
                                             )));
                                             crate::ipc::remove_endpoint();
                                             emit(DaemonEvent::Quit);
+                                            if let Some(ref host) = plugin_host {
+                                                host.shutdown();
+                                            }
                                             crate::tray::request_daemon_tray_exit();
                                             if let Some(h) = qr_abort.take() { h.abort(); }
                                             for h in std::mem::take(&mut *lock_unpoisoned(&active_sends)) {
@@ -1735,6 +1800,90 @@ where
                                         }
                                     }
                                 }
+                                DaemonCommand::RefreshPlugins => {
+                                    spawn_plugin_refresh(
+                                        cfg.clone(),
+                                        plugin_catalog.clone(),
+                                        plugin_state.clone(),
+                                        plugin_busy.clone(),
+                                        emit.clone(),
+                                    );
+                                }
+                                DaemonCommand::InstallPlugin(plugin_id) => {
+                                    spawn_plugin_install(
+                                        plugin_id,
+                                        plugin_catalog.clone(),
+                                        plugin_state.clone(),
+                                        plugin_busy.clone(),
+                                        emit.clone(),
+                                    );
+                                }
+                                DaemonCommand::ImportPluginZip { plugin_id, zip_path } => {
+                                    spawn_plugin_import_zip(
+                                        plugin_id,
+                                        zip_path,
+                                        plugin_catalog.clone(),
+                                        plugin_state.clone(),
+                                        plugin_busy.clone(),
+                                        emit.clone(),
+                                    );
+                                }
+                                DaemonCommand::UninstallPlugin(plugin_id) => {
+                                    spawn_plugin_uninstall(
+                                        plugin_id,
+                                        plugin_catalog.clone(),
+                                        plugin_state.clone(),
+                                        plugin_busy.clone(),
+                                        emit.clone(),
+                                    );
+                                }
+                                DaemonCommand::LaunchMirror { peer, package } => {
+                                    let Some(ref host) = plugin_host else {
+                                        let msg = "后台插件 IPC 宿主未就绪，请重启 HyperDrop 后重试。".to_string();
+                                        let mut snap = lock_unpoisoned(&plugin_state);
+                                        snap.notice = Some((false, msg.clone()));
+                                        emit(DaemonEvent::PluginsUpdated(snap.clone()));
+                                        emit(DaemonEvent::Log(msg));
+                                        continue;
+                                    };
+                                    let Some(exe) = crate::plugins::resolve_plugin_executable(
+                                        hyperdrop_plugin_ipc::MIRROR_PLUGIN_ID,
+                                    ) else {
+                                        let msg = "尚未安装「妙享桌面 · 手机投屏」插件，请先在扩展插件页安装或导入插件包。".to_string();
+                                        let mut snap = lock_unpoisoned(&plugin_state);
+                                        snap.notice = Some((false, msg.clone()));
+                                        emit(DaemonEvent::PluginsUpdated(snap.clone()));
+                                        emit(DaemonEvent::Log(msg));
+                                        continue;
+                                    };
+                                    let effective_peer = peer.or_else(|| {
+                                        sessions.values().next().map(|p| p.endpoint.clone())
+                                    });
+                                    match crate::plugin_host::spawn_mirror_plugin(
+                                        host,
+                                        &exe,
+                                        effective_peer.as_ref(),
+                                        package.as_deref(),
+                                    ) {
+                                        Ok(()) => {
+                                            let msg = match &effective_peer {
+                                                Some(ep) => format!("已启动「妙享桌面」独立投屏窗口（目标设备：{}）。", ep.name),
+                                                None => "已启动「妙享桌面」独立投屏窗口，请在窗口内选择设备。".into(),
+                                            };
+                                            let mut snap = lock_unpoisoned(&plugin_state);
+                                            snap.notice = Some((true, msg.clone()));
+                                            emit(DaemonEvent::PluginsUpdated(snap.clone()));
+                                            emit(DaemonEvent::Log(msg));
+                                        }
+                                        Err(err) => {
+                                            let msg = format!("启动「妙享桌面」插件失败：{err:#}");
+                                            let mut snap = lock_unpoisoned(&plugin_state);
+                                            snap.notice = Some((false, msg.clone()));
+                                            emit(DaemonEvent::PluginsUpdated(snap.clone()));
+                                            emit(DaemonEvent::Log(msg));
+                                        }
+                                    }
+                                }
                                 DaemonCommand::StartService => {
                                     if !service_running {
                                         service_running = true;
@@ -1755,6 +1904,9 @@ where
                                 }
                                 DaemonCommand::Shutdown => {
                                     emit(DaemonEvent::Quit);
+                                    if let Some(ref host) = plugin_host {
+                                        host.shutdown();
+                                    }
                                     if let Some(h) = qr_abort.take() { h.abort(); }
                                     for h in std::mem::take(&mut *lock_unpoisoned(&active_sends)) {
                                         h.cancelled.store(true, Ordering::Release);
@@ -1801,6 +1953,251 @@ impl Drop for AtomicFlagGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
+}
+
+fn spawn_plugin_refresh<F>(
+    cfg: Arc<Mutex<AppConfig>>,
+    plugin_catalog: Arc<Mutex<Vec<hyperdrop_plugin_ipc::PluginCatalogEntry>>>,
+    plugin_state: Arc<Mutex<crate::plugins::PluginCenterSnapshot>>,
+    plugin_busy: Arc<AtomicBool>,
+    emit: F,
+) where
+    F: Fn(DaemonEvent) + Send + Sync + Clone + 'static,
+{
+    if plugin_busy.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    tokio::spawn(async move {
+        let _guard = AtomicFlagGuard(plugin_busy);
+        {
+            let mut snap = lock_unpoisoned(&plugin_state);
+            snap.refreshing = true;
+            snap.notice = Some((true, "正在同步官方插件目录与本地安装状态…".into()));
+            emit(DaemonEvent::PluginsUpdated(snap.clone()));
+        }
+        let github_token = lock_unpoisoned(&cfg).github_token.clone();
+        let now = crate::updater::now_unix_secs();
+        match crate::plugins::fetch_remote_catalog(github_token.as_deref()).await {
+            Ok((catalog, soft_notice)) => {
+                *lock_unpoisoned(&plugin_catalog) = catalog.clone();
+                let notice = match soft_notice {
+                    Some(msg) => Some((true, msg)),
+                    None => Some((true, "已刷新官方插件目录（plugins-v1）及本地状态。".into())),
+                };
+                let next =
+                    crate::plugins::PluginCenterSnapshot::scan_local(&catalog, Some(now), notice);
+                *lock_unpoisoned(&plugin_state) = next.clone();
+                emit(DaemonEvent::PluginsUpdated(next));
+            }
+            Err(err) => {
+                let catalog = lock_unpoisoned(&plugin_catalog).clone();
+                let msg = format!("刷新远程插件目录失败（仍可使用本地插件）：{err:#}");
+                let next = crate::plugins::PluginCenterSnapshot::scan_local(
+                    &catalog,
+                    Some(now),
+                    Some((false, msg.clone())),
+                );
+                *lock_unpoisoned(&plugin_state) = next.clone();
+                emit(DaemonEvent::PluginsUpdated(next));
+                emit(DaemonEvent::Log(msg));
+            }
+        }
+    });
+}
+
+fn spawn_plugin_install<F>(
+    plugin_id: String,
+    plugin_catalog: Arc<Mutex<Vec<hyperdrop_plugin_ipc::PluginCatalogEntry>>>,
+    plugin_state: Arc<Mutex<crate::plugins::PluginCenterSnapshot>>,
+    plugin_busy: Arc<AtomicBool>,
+    emit: F,
+) where
+    F: Fn(DaemonEvent) + Send + Sync + Clone + 'static,
+{
+    if plugin_busy.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    tokio::spawn(async move {
+        let _guard = AtomicFlagGuard(plugin_busy);
+        let catalog = lock_unpoisoned(&plugin_catalog).clone();
+        let Some(entry) = catalog.iter().find(|e| e.id == plugin_id).cloned() else {
+            let mut snap = lock_unpoisoned(&plugin_state);
+            snap.notice = Some((false, format!("未找到插件：{plugin_id}")));
+            emit(DaemonEvent::PluginsUpdated(snap.clone()));
+            return;
+        };
+        {
+            let mut snap = lock_unpoisoned(&plugin_state);
+            if let Some(item) = snap.find_mut(&plugin_id) {
+                item.state = crate::plugins::PluginInstallState::Downloading {
+                    downloaded_bytes: 0,
+                    total_bytes: entry.size_bytes,
+                };
+            }
+            snap.notice = Some((true, format!("正在下载并校验「{}」插件包…", entry.name)));
+            emit(DaemonEvent::PluginsUpdated(snap.clone()));
+        }
+
+        let state_p = plugin_state.clone();
+        let emit_p = emit.clone();
+        let pid_p = plugin_id.clone();
+        let res = crate::plugins::download_and_install_plugin(&entry, move |dl, total| {
+            let mut snap = lock_unpoisoned(&state_p);
+            if let Some(item) = snap.find_mut(&pid_p) {
+                item.state = crate::plugins::PluginInstallState::Downloading {
+                    downloaded_bytes: dl,
+                    total_bytes: total,
+                };
+            }
+            emit_p(DaemonEvent::PluginsUpdated(snap.clone()));
+        })
+        .await;
+
+        let checked = lock_unpoisoned(&plugin_state).last_checked_secs;
+        match res {
+            Ok(manifest) => {
+                let msg = format!(
+                    "插件「{}」v{} 已通过 SHA-256 校验并安装就绪。",
+                    manifest.name, manifest.version
+                );
+                let next = crate::plugins::PluginCenterSnapshot::scan_local(
+                    &catalog,
+                    checked,
+                    Some((true, msg.clone())),
+                );
+                *lock_unpoisoned(&plugin_state) = next.clone();
+                emit(DaemonEvent::PluginsUpdated(next));
+                emit(DaemonEvent::Log(msg));
+            }
+            Err(err) => {
+                let msg = format!("安装插件「{}」失败：{err:#}", entry.name);
+                let mut next = crate::plugins::PluginCenterSnapshot::scan_local(
+                    &catalog,
+                    checked,
+                    Some((false, msg.clone())),
+                );
+                if let Some(item) = next.find_mut(&plugin_id)
+                    && !item.is_ready()
+                {
+                    item.state = crate::plugins::PluginInstallState::Failed {
+                        message: format!("{err:#}"),
+                    };
+                }
+                *lock_unpoisoned(&plugin_state) = next.clone();
+                emit(DaemonEvent::PluginsUpdated(next));
+                emit(DaemonEvent::Log(msg));
+            }
+        }
+    });
+}
+
+fn spawn_plugin_import_zip<F>(
+    plugin_id: String,
+    zip_path: PathBuf,
+    plugin_catalog: Arc<Mutex<Vec<hyperdrop_plugin_ipc::PluginCatalogEntry>>>,
+    plugin_state: Arc<Mutex<crate::plugins::PluginCenterSnapshot>>,
+    plugin_busy: Arc<AtomicBool>,
+    emit: F,
+) where
+    F: Fn(DaemonEvent) + Send + Sync + Clone + 'static,
+{
+    if plugin_busy.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    tokio::spawn(async move {
+        let _guard = AtomicFlagGuard(plugin_busy);
+        let catalog = lock_unpoisoned(&plugin_catalog).clone();
+        let Some(entry) = catalog.iter().find(|e| e.id == plugin_id).cloned() else {
+            let mut snap = lock_unpoisoned(&plugin_state);
+            snap.notice = Some((false, format!("未找到目标插件定义：{plugin_id}")));
+            emit(DaemonEvent::PluginsUpdated(snap.clone()));
+            return;
+        };
+        {
+            let mut snap = lock_unpoisoned(&plugin_state);
+            if let Some(item) = snap.find_mut(&plugin_id) {
+                item.state = crate::plugins::PluginInstallState::Installing;
+            }
+            snap.notice = Some((true, format!("正在解压并校验本地插件包：{}…", zip_path.display())));
+            emit(DaemonEvent::PluginsUpdated(snap.clone()));
+        }
+
+        let entry_c = entry.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            crate::plugins::install_plugin_from_local_zip(&entry_c, &zip_path)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("解压线程异常退出：{e}"))
+        .and_then(|r| r);
+
+        let checked = lock_unpoisoned(&plugin_state).last_checked_secs;
+        match res {
+            Ok(manifest) => {
+                let msg = format!(
+                    "已从本地压缩包安装「{}」v{}，现可直接启动。",
+                    manifest.name, manifest.version
+                );
+                let next = crate::plugins::PluginCenterSnapshot::scan_local(
+                    &catalog,
+                    checked,
+                    Some((true, msg.clone())),
+                );
+                *lock_unpoisoned(&plugin_state) = next.clone();
+                emit(DaemonEvent::PluginsUpdated(next));
+                emit(DaemonEvent::Log(msg));
+            }
+            Err(err) => {
+                let msg = format!("导入本地插件包失败：{err:#}");
+                let next = crate::plugins::PluginCenterSnapshot::scan_local(
+                    &catalog,
+                    checked,
+                    Some((false, msg.clone())),
+                );
+                *lock_unpoisoned(&plugin_state) = next.clone();
+                emit(DaemonEvent::PluginsUpdated(next));
+                emit(DaemonEvent::Log(msg));
+            }
+        }
+    });
+}
+
+fn spawn_plugin_uninstall<F>(
+    plugin_id: String,
+    plugin_catalog: Arc<Mutex<Vec<hyperdrop_plugin_ipc::PluginCatalogEntry>>>,
+    plugin_state: Arc<Mutex<crate::plugins::PluginCenterSnapshot>>,
+    plugin_busy: Arc<AtomicBool>,
+    emit: F,
+) where
+    F: Fn(DaemonEvent) + Send + Sync + Clone + 'static,
+{
+    if plugin_busy.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    tokio::spawn(async move {
+        let _guard = AtomicFlagGuard(plugin_busy);
+        let catalog = lock_unpoisoned(&plugin_catalog).clone();
+        let pid_c = plugin_id.clone();
+        let res = tokio::task::spawn_blocking(move || crate::plugins::uninstall_plugin(&pid_c))
+            .await
+            .map_err(|e| anyhow::anyhow!("卸载线程异常退出：{e}"))
+            .and_then(|r| r);
+        let checked = lock_unpoisoned(&plugin_state).last_checked_secs;
+        let notice = match res {
+            Ok(()) => {
+                let msg = format!("已卸载插件目录（{plugin_id}）。");
+                emit(DaemonEvent::Log(msg.clone()));
+                Some((true, msg))
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                emit(DaemonEvent::Log(msg.clone()));
+                Some((false, msg))
+            }
+        };
+        let next = crate::plugins::PluginCenterSnapshot::scan_local(&catalog, checked, notice);
+        *lock_unpoisoned(&plugin_state) = next.clone();
+        emit(DaemonEvent::PluginsUpdated(next));
+    });
 }
 
 fn spawn_update_check<F>(

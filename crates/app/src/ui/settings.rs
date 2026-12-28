@@ -39,6 +39,7 @@ pub fn render_settings_page(
         NavPage::History => render_history(app, pal, cx).into_any_element(),
         NavPage::Diagnostics => render_diagnostics(app, pal, cx).into_any_element(),
         NavPage::About => render_about(app, pal, cx).into_any_element(),
+        NavPage::Plugins => super::plugins::render_plugins_page(app, pal, cx).into_any_element(),
         NavPage::Home => home::render_home_page(app, pal, cx).into_any_element(),
     }
 }

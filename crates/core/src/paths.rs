@@ -94,6 +94,10 @@ pub fn logs_dir() -> PathBuf {
     data_dir().join("logs")
 }
 
+pub fn plugins_dir() -> PathBuf {
+    data_dir().join("plugins")
+}
+
 pub fn config_file() -> PathBuf {
     config_dir().join("config.json")
 }

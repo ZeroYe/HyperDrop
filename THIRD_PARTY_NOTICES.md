@@ -20,4 +20,8 @@ Key adaptations in HyperDrop (Windows x64 Edition):
 - Vendored under `crates/core/vendor/kcp/` (`ikcp.c`, `ikcp.h`)
 - License: MIT License
 
+## Cisco OpenH264 (`openh264` / `openh264-sys2`)
+- Used exclusively by the optional standalone `hyperdrop-mirror` extension plugin for pure software H.264 decoding.
+- License: BSD-2-Clause License
+
 No proprietary Xiaomi binaries, DLLs, SDKs, or copyrighted brand assets are included in this repository or its release packages.

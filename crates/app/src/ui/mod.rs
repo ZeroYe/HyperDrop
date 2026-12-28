@@ -7,6 +7,7 @@
 //! - Executor-agnostic lock-free `WakeSignal` bridging daemon IPC to GPUI foreground tasks
 
 mod home;
+mod plugins;
 mod radar;
 mod send;
 mod settings;
@@ -61,6 +62,7 @@ const SEND_H_INAPP: f32 = 595.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavPage {
     Home,
+    Plugins,
     General,
     Transfer,
     Account,
@@ -73,6 +75,7 @@ impl NavPage {
     pub fn slug(self) -> &'static str {
         match self {
             NavPage::Home => "home",
+            NavPage::Plugins => "plugins",
             NavPage::General => "settings",
             NavPage::Transfer => "transfer",
             NavPage::Account => "account",
@@ -84,6 +87,7 @@ impl NavPage {
 
     pub fn from_slug(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "plugins" | "plugin" | "extensions" => NavPage::Plugins,
             "settings" | "general" => NavPage::General,
             "transfer" | "clipboard" => NavPage::Transfer,
             "account" | "login" => NavPage::Account,
@@ -151,6 +155,7 @@ pub struct HyperDropApp {
     pub(crate) inline_notice: Option<String>,
     pub(crate) transfer: Option<TransferSnapshot>,
     pub(crate) update: crate::updater::UpdateSnapshot,
+    pub(crate) plugins: crate::plugins::PluginCenterSnapshot,
     pub(crate) logs: VecDeque<String>,
     pub(crate) logs_text_cache: SharedString,
     pub(crate) daemon: Option<DaemonHandle>,
@@ -441,6 +446,12 @@ impl HyperDropApp {
             _ => None,
         };
 
+        let initial_plugins = if preview_mode {
+            crate::plugins::PluginCenterSnapshot::demo_preview()
+        } else {
+            crate::plugins::PluginCenterSnapshot::default()
+        };
+
         let mut app = Self {
             is_send_window,
             page: initial_page,
@@ -465,6 +476,7 @@ impl HyperDropApp {
             inline_notice: None,
             transfer: initial_transfer,
             update: initial_update,
+            plugins: initial_plugins,
             logs: VecDeque::new(),
             logs_text_cache: SharedString::default(),
             daemon,
@@ -735,6 +747,9 @@ impl HyperDropApp {
                         self.config.last_update_check_secs.max(Some(ts));
                 }
                 self.update = upd;
+            }
+            DaemonEvent::PluginsUpdated(plugs) => {
+                self.plugins = plugs;
             }
             DaemonEvent::ClipboardToast { .. } => {}
             DaemonEvent::Log(l) => {
@@ -1338,6 +1353,106 @@ impl HyperDropApp {
         cx.notify();
     }
 
+    pub(crate) fn is_mirror_plugin_ready(&self) -> bool {
+        self.plugins
+            .is_plugin_ready(hyperdrop_plugin_ipc::MIRROR_PLUGIN_ID)
+    }
+
+    pub(crate) fn refresh_plugins(&mut self, cx: &mut Context<Self>) {
+        if self.plugins.refreshing {
+            return;
+        }
+        if self.preview_mode {
+            self.plugins.notice = Some((
+                true,
+                "预览模式：已模拟刷新官方插件目录（plugins-v1）及本地状态。".into(),
+            ));
+            cx.notify();
+            return;
+        }
+        self.plugins.refreshing = true;
+        self.send_cmd(DaemonCommand::RefreshPlugins);
+        cx.notify();
+    }
+
+    pub(crate) fn install_plugin(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        if self.preview_mode {
+            self.plugins.notice = Some((true, format!("预览模式：已模拟安装插件 {plugin_id}。")));
+            cx.notify();
+            return;
+        }
+        self.send_cmd(DaemonCommand::InstallPlugin(plugin_id));
+        cx.notify();
+    }
+
+    pub(crate) fn uninstall_plugin(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        if self.preview_mode {
+            self.plugins.notice = Some((true, format!("预览模式：已模拟卸载插件 {plugin_id}。")));
+            cx.notify();
+            return;
+        }
+        self.send_cmd(DaemonCommand::UninstallPlugin(plugin_id));
+        cx.notify();
+    }
+
+    pub(crate) fn pick_plugin_zip_async(
+        &mut self,
+        plugin_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preview_mode {
+            self.plugins.notice = Some((
+                true,
+                "预览模式：可选择本地构建的 HyperDrop-v*-plugin-mirror-win64.zip 压缩包离线安装。".into(),
+            ));
+            cx.notify();
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择插件 ZIP 压缩包".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(zip_path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |app, cx| {
+                    app.send_cmd(DaemonCommand::ImportPluginZip {
+                        plugin_id: plugin_id.clone(),
+                        zip_path,
+                    });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn launch_mirror(
+        &mut self,
+        peer: Option<DeviceEndpoint>,
+        package: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preview_mode {
+            let label = peer
+                .as_ref()
+                .map(|p| format!("（目标设备：{}）", p.name))
+                .unwrap_or_default();
+            self.plugins.notice = Some((
+                true,
+                format!("预览模式：已模拟启动「妙享桌面」独立投屏窗口{label}。"),
+            ));
+            cx.notify();
+            return;
+        }
+        self.send_cmd(DaemonCommand::LaunchMirror { peer, package });
+        cx.notify();
+    }
+
     pub(crate) fn run_diagnostics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.diag_copied = false;
         if self.preview_mode {
@@ -1804,6 +1919,7 @@ impl HyperDropApp {
             .p(px(8.0))
             .gap(px(4.0))
             .child(nav_item(NavPage::Home, AppIcon::House, "首页", cx))
+            .child(nav_item(NavPage::Plugins, AppIcon::Blocks, "扩展插件", cx))
             .child(
                 div()
                     .w_full()
@@ -1849,10 +1965,10 @@ impl Render for HyperDropApp {
         let body = if self.is_send_window {
             send::render_send_window_body(self, pal, cx).into_any_element()
         } else {
-            let content = if self.page == NavPage::Home {
-                home::render_home_page(self, pal, cx).into_any_element()
-            } else {
-                settings::render_settings_page(self, pal, cx)
+            let content = match self.page {
+                NavPage::Home => home::render_home_page(self, pal, cx).into_any_element(),
+                NavPage::Plugins => plugins::render_plugins_page(self, pal, cx).into_any_element(),
+                _ => settings::render_settings_page(self, pal, cx),
             };
             h_flex()
                 .flex_1()

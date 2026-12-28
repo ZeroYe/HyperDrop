@@ -20,6 +20,6 @@ pub use identity::{
     ServiceRegion,
 };
 pub use transport::discovery;
-pub use features::{clipboard, mishare};
+pub use features::{apps, clipboard, desktop, mishare};
 pub use proximity::{BleDevice, WifiCapabilities};
 pub use session::{ConnectOptions, LinkKind, Session};
