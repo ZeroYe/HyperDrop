@@ -511,6 +511,7 @@ mod tests {
             filename: "等待对端确认接收…".into(),
             transferred: 0,
             total: 1,
+            speed_bps: None,
             status: "等待确认".into(),
             done: false,
             failed: false,

@@ -272,6 +272,13 @@ fn main() -> Result<()> {
                 mode: SendUiMode::ContextMenu,
             },
             7 => WindowKind::Main(NavPage::About),
+            8 => WindowKind::Main(NavPage::Home),
+            9 => WindowKind::Send {
+                files: vec![
+                    PathBuf::from("fuxi-ota_full-OS4.0.2.0.XMCCNXM-user-17.0-20261227.zip"),
+                ],
+                mode: SendUiMode::ContextMenu,
+            },
             _ => WindowKind::Main(NavPage::Home),
         };
         return ui::run_gui(config, kind, Some(step), None);

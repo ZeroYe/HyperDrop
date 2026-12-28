@@ -8,7 +8,7 @@ use super::{
     HyperDropApp, NavPage, RecentTab, radar,
     theme::{self, AppIcon, Palette},
 };
-use crate::daemon::format_bytes;
+use crate::daemon::{format_bytes, format_speed};
 use gpui_kit::{
     Context, ExternalPaths, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
@@ -108,6 +108,7 @@ pub fn render_home_page(
         } else {
             0.0
         };
+        let pct = (ratio * 100.0).round() as u32;
         let is_outgoing = tr.direction.starts_with("发送");
         let (bar_bg, icon_name, icon_color, border_color) = if tr.failed {
             (pal.red, AppIcon::CircleAlert, pal.red, pal.red_border)
@@ -127,16 +128,34 @@ pub fn render_home_page(
                 pal.accent_border,
             )
         };
-        let status_line = if tr.done {
-            format!("{} · {}", tr.direction, tr.status)
+        let title_line = if tr.done {
+            if !tr.failed && !tr.cancelled && tr.total > 1 {
+                format!(
+                    "{} · {} ({})",
+                    tr.direction,
+                    tr.status,
+                    format_bytes(tr.transferred)
+                )
+            } else {
+                format!("{} · {}", tr.direction, tr.status)
+            }
         } else {
-            format!(
-                "{} · {} ({}%)",
-                tr.direction,
-                tr.filename,
-                (ratio * 100.0).round() as u32
-            )
+            format!("{} · {}", tr.direction, tr.filename)
         };
+        let detail_left = if tr.total > 1 {
+            format!(
+                "{} · {} / {}",
+                tr.status,
+                format_bytes(tr.transferred),
+                format_bytes(tr.total)
+            )
+        } else {
+            tr.status.clone()
+        };
+        let speed_label = tr
+            .speed_bps
+            .filter(|&bps| !tr.done && bps > 0)
+            .map(format_speed);
         let cancel_label = if is_outgoing { "取消发送" } else { "取消接收" };
         let fill_ratio = if tr.cancelled {
             0.0
@@ -169,6 +188,7 @@ pub fn render_home_page(
                                 .gap(px(7.0))
                                 .child(
                                     theme::icon(icon_name)
+                                        .flex_shrink_0()
                                         .size(px(14.0))
                                         .text_color(icon_color),
                                 )
@@ -182,7 +202,7 @@ pub fn render_home_page(
                                         .text_size(px(12.0))
                                         .font_semibold()
                                         .text_color(pal.text_primary)
-                                        .child(status_line),
+                                        .child(title_line),
                                 ),
                         )
                         .when(!tr.done, |el| {
@@ -242,7 +262,7 @@ pub fn render_home_page(
                 .child(
                     div()
                         .w_full()
-                        .h(px(4.0))
+                        .h(px(5.0))
                         .rounded_full()
                         .bg(pal.card_subtle)
                         .overflow_hidden()
@@ -255,7 +275,55 @@ pub fn render_home_page(
                                     .bg(bar_bg),
                             )
                         }),
-                ),
+                )
+                .when(!tr.done, |el| {
+                    el.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(11.0))
+                                    .text_color(pal.text_secondary)
+                                    .child(detail_left),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .when_some(speed_label, |row, spd| {
+                                        row.child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_semibold()
+                                                .text_color(pal.accent)
+                                                .child(spd),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(pal.text_muted)
+                                                .child("·"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_semibold()
+                                            .text_color(pal.text_primary)
+                                            .child(format!("{pct}%")),
+                                    ),
+                            ),
+                    )
+                }),
         );
     }
 

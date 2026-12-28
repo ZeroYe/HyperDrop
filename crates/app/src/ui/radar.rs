@@ -2,7 +2,7 @@
 //! Supports per-device live circular progress arcs, click-to-send (or native async pick-and-send),
 //! and direct drag-and-drop onto individual device nodes.
 use super::{HyperDropApp, NavPage, theme::{self, AppIcon, Palette}};
-use crate::daemon::TransferSnapshot;
+use crate::daemon::{TransferSnapshot, format_speed};
 use gpui_kit::{
     Context, ExternalPaths, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
     PathBuilder, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, point,
@@ -87,7 +87,7 @@ fn build_arc_path(
 fn peer_transfer_state(
     transfer: Option<&TransferSnapshot>,
     dev: &DeviceEndpoint,
-) -> Option<(f32, bool, bool)> {
+) -> Option<(f32, bool, bool, Option<u64>)> {
     let tr = transfer?;
     if tr.cancelled || tr.peer_key != Some((dev.ip, dev.port)) {
         return None;
@@ -97,7 +97,7 @@ fn peer_transfer_state(
     } else {
         0.0
     };
-    Some((ratio, tr.done, tr.failed))
+    Some((ratio, tr.done, tr.failed, tr.speed_bps))
 }
 
 /// Header row (`附近的设备 N` + `雷达 | 列表` toggle + refresh icon) shared by Home and Send windows.
@@ -283,7 +283,7 @@ fn render_radar_card(
         .iter()
         .zip(positions.iter())
         .filter_map(|(dev, &(nx, ny))| {
-            let (ratio, done, failed) = peer_transfer_state(app.transfer.as_ref(), dev)?;
+            let (ratio, done, failed, _) = peer_transfer_state(app.transfer.as_ref(), dev)?;
             if done {
                 return None;
             }
@@ -407,9 +407,12 @@ fn render_radar_card(
         let connected = app.connected_peers.contains(&(dev.ip, dev.port));
         let transfer_info = peer_transfer_state(app.transfer.as_ref(), &dev);
         let status_caption = match transfer_info {
-            Some((ratio, false, false)) => format!("{}%", (ratio * 100.0).round() as u32),
-            Some((_, true, false)) => "已完成".to_string(),
-            Some((_, true, true)) => "失败".to_string(),
+            Some((ratio, false, false, Some(bps))) if bps > 0 => {
+                format!("{}% · {}", (ratio * 100.0).round() as u32, format_speed(bps))
+            }
+            Some((ratio, false, false, _)) => format!("{}%", (ratio * 100.0).round() as u32),
+            Some((_, true, false, _)) => "已完成".to_string(),
+            Some((_, true, true, _)) => "失败".to_string(),
             _ if connected => {
                 if app.send_queue.is_empty() {
                     "点击发送".to_string()
@@ -420,13 +423,13 @@ fn render_radar_card(
             _ => "等待连接".to_string(),
         };
         let caption_color = match transfer_info {
-            Some((_, false, false)) => pal.accent,
-            Some((_, true, false)) => pal.green_text,
-            Some((_, true, true)) => pal.red,
+            Some((_, false, false, _)) => pal.accent,
+            Some((_, true, false, _)) => pal.green_text,
+            Some((_, true, true, _)) => pal.red,
             _ if connected => pal.accent,
             _ => pal.text_muted,
         };
-        let show_done_check = matches!(transfer_info, Some((_, true, false)));
+        let show_done_check = matches!(transfer_info, Some((_, true, false, _)));
         let dev_click = dev.clone();
         let dev_drop = dev.clone();
         let has_queue = !app.send_queue.is_empty();
@@ -698,7 +701,10 @@ fn render_device_list_card(
         let has_queue = !app.send_queue.is_empty();
 
         let send_label = match transfer_info {
-            Some((ratio, false, false)) => format!("{}%", (ratio * 100.0).round() as u32),
+            Some((ratio, false, false, Some(bps))) if bps > 0 => {
+                format!("{}% · {}", (ratio * 100.0).round() as u32, format_speed(bps))
+            }
+            Some((ratio, false, false, _)) => format!("{}%", (ratio * 100.0).round() as u32),
             _ if has_queue => "立即发送".to_string(),
             _ => "发送文件".to_string(),
         };

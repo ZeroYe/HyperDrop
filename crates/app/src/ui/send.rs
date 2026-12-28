@@ -4,7 +4,7 @@ use super::{
     HyperDropApp, SendUiMode, home, radar,
     theme::{self, AppIcon, Palette},
 };
-use crate::daemon::format_bytes;
+use crate::daemon::{format_bytes, format_speed};
 use gpui_kit::{
     Context, ExternalPaths, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
@@ -137,11 +137,23 @@ pub fn render_send_window_body(
         } else {
             0.0
         };
-        let cancel_label = if tr.direction.starts_with("发送") {
-            "取消发送"
+        let pct = (ratio * 100.0).round() as u32;
+        let is_outgoing = tr.direction.starts_with("发送");
+        let cancel_label = if is_outgoing { "取消发送" } else { "取消接收" };
+        let detail_left = if tr.total > 1 {
+            format!(
+                "{} · {} / {}",
+                tr.status,
+                format_bytes(tr.transferred),
+                format_bytes(tr.total)
+            )
         } else {
-            "取消接收"
+            tr.status.clone()
         };
+        let speed_label = tr
+            .speed_bps
+            .filter(|&bps| bps > 0)
+            .map(format_speed);
         content = content.child(
             v_flex()
                 .w_full()
@@ -159,61 +171,66 @@ pub fn render_send_window_body(
                         .justify_between()
                         .gap(px(8.0))
                         .child(
-                            div()
+                            h_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_size(px(12.0))
-                                .font_semibold()
-                                .text_color(pal.text_primary)
-                                .child(format!("{} · {}", tr.direction, tr.filename)),
+                                .items_center()
+                                .gap(px(7.0))
+                                .child(
+                                    theme::icon(if is_outgoing {
+                                        AppIcon::Upload
+                                    } else {
+                                        AppIcon::Download
+                                    })
+                                    .flex_shrink_0()
+                                    .size(px(14.0))
+                                    .text_color(pal.accent),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(12.0))
+                                        .font_semibold()
+                                        .text_color(pal.text_primary)
+                                        .child(format!("{} · {}", tr.direction, tr.filename)),
+                                ),
                         )
                         .child(
                             h_flex()
+                                .id("send-cancel-transfer")
                                 .flex_shrink_0()
+                                .h(px(24.0))
+                                .px(px(9.0))
+                                .rounded(px(6.0))
+                                .bg(pal.red_soft)
+                                .border_1()
+                                .border_color(pal.red_border)
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(px(4.0))
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .font_semibold()
+                                .text_color(pal.red)
+                                .hover(move |s| s.border_color(pal.red))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_transfer(cx);
+                                }))
                                 .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .font_semibold()
-                                        .text_color(pal.accent)
-                                        .child(format!("{}%", (ratio * 100.0).round() as u32)),
+                                    theme::icon(AppIcon::X)
+                                        .size(px(11.0))
+                                        .text_color(pal.red),
                                 )
-                                .child(
-                                    h_flex()
-                                        .id("send-cancel-transfer")
-                                        .h(px(24.0))
-                                        .px(px(9.0))
-                                        .rounded(px(6.0))
-                                        .bg(pal.red_soft)
-                                        .border_1()
-                                        .border_color(pal.red_border)
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .cursor_pointer()
-                                        .text_size(px(11.0))
-                                        .font_semibold()
-                                        .text_color(pal.red)
-                                        .hover(move |s| s.border_color(pal.red))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.cancel_transfer(cx);
-                                        }))
-                                        .child(
-                                            theme::icon(AppIcon::X)
-                                                .size(px(11.0))
-                                                .text_color(pal.red),
-                                        )
-                                        .child(cancel_label),
-                                ),
+                                .child(cancel_label),
                         ),
                 )
                 .child(
                     div()
                         .w_full()
-                        .h(px(4.0))
+                        .h(px(5.0))
                         .rounded_full()
                         .bg(pal.card_subtle)
                         .overflow_hidden()
@@ -223,6 +240,52 @@ pub fn render_send_window_body(
                                 .w(gpui_kit::relative(ratio.max(0.05)))
                                 .rounded_full()
                                 .bg(pal.accent),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(11.0))
+                                .text_color(pal.text_secondary)
+                                .child(detail_left),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(5.0))
+                                .when_some(speed_label, |row, spd| {
+                                    row.child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_semibold()
+                                            .text_color(pal.accent)
+                                            .child(spd),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(pal.text_muted)
+                                            .child("·"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_semibold()
+                                        .text_color(pal.text_primary)
+                                        .child(format!("{pct}%")),
+                                ),
                         ),
                 ),
         );

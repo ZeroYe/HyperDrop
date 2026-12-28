@@ -379,6 +379,36 @@ impl HyperDropApp {
             )
         };
 
+        let initial_transfer = match preview_step {
+            Some(8) => Some(TransferSnapshot {
+                direction: "来自 Xiaomi 17 Pro".into(),
+                filename: "fuxi-ota_full-OS4.0.2.0.XMCCNXM-user-17.0-20261227.zip".into(),
+                transferred: 1_048_576_000,
+                total: 7_484_115_353,
+                speed_bps: Some(67_947_724),
+                status: "正在传输 (1/1)".into(),
+                done: false,
+                failed: false,
+                cancelled: false,
+                show_popup: true,
+                peer_key: Some((std::net::Ipv4Addr::new(192, 168, 1, 24), 51888)),
+            }),
+            Some(9) => Some(TransferSnapshot {
+                direction: "发送 → Xiaomi 17 Pro".into(),
+                filename: "fuxi-ota_full-OS4.0.2.0.XMCCNXM-user-17.0-20261227.zip".into(),
+                transferred: 5_089_198_440,
+                total: 7_484_115_353,
+                speed_bps: Some(61_236_838),
+                status: "正在传输 (1/1)".into(),
+                done: false,
+                failed: false,
+                cancelled: false,
+                show_popup: true,
+                peer_key: Some((std::net::Ipv4Addr::new(192, 168, 1, 24), 51888)),
+            }),
+            _ => None,
+        };
+
         let mut app = Self {
             is_send_window,
             page: initial_page,
@@ -401,7 +431,7 @@ impl HyperDropApp {
             send_awaiting_result: false,
             send_result_overlay: None,
             inline_notice: None,
-            transfer: None,
+            transfer: initial_transfer,
             update: initial_update,
             logs: VecDeque::new(),
             logs_text_cache: SharedString::default(),
@@ -1026,8 +1056,9 @@ impl HyperDropApp {
             self.transfer = Some(TransferSnapshot {
                 direction: format!("发送 → {}", dev.name),
                 filename: name,
-                transferred: 68,
-                total: 100,
+                transferred: 5_089_198_440,
+                total: 7_484_115_353,
+                speed_bps: Some(67_947_724),
                 status: "预览模式演示中".into(),
                 done: false,
                 failed: false,

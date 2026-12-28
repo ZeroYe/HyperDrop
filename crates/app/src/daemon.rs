@@ -14,7 +14,7 @@ use hyperdrop_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::{
@@ -66,6 +66,8 @@ pub struct TransferSnapshot {
     pub filename: String,
     pub transferred: u64,
     pub total: u64,
+    #[serde(default)]
+    pub speed_bps: Option<u64>,
     pub status: String,
     pub done: bool,
     pub failed: bool,
@@ -1109,6 +1111,7 @@ where
                                             filename: "发送失败".into(),
                                             transferred: 0,
                                             total: 1,
+                                            speed_bps: None,
                                             status: "请先登录小米账号".into(),
                                             done: true,
                                             failed: true,
@@ -1163,6 +1166,7 @@ where
                                                 filename: "无有效文件".into(),
                                                 transferred: 0,
                                                 total: 1,
+                                                speed_bps: None,
                                                 status: "所选路径为空或不包含常规文件".into(),
                                                 done: true,
                                                 failed: true,
@@ -1190,6 +1194,7 @@ where
                                             filename: first_name.clone(),
                                             transferred: 0,
                                             total: 1,
+                                            speed_bps: None,
                                             status: format!("正在准备发送（共 {} 个文件）…", files.len()),
                                             done: false,
                                             failed: false,
@@ -1221,6 +1226,7 @@ where
                                                             filename: first_name.clone(),
                                                             transferred: 0,
                                                             total: 1,
+                                                            speed_bps: None,
                                                             status: msg.clone(),
                                                             done: true,
                                                             failed: true,
@@ -1275,6 +1281,7 @@ where
                                                 let mut failed_err = None;
                                                 let mut completed = None;
                                                 let mut was_cancelled = false;
+                                                let mut speed_tracker = TransferSpeedTracker::new();
                                                 while let Ok(ev) = events.recv().await {
                                                     if cflag.load(Ordering::Acquire) {
                                                         was_cancelled = true;
@@ -1288,6 +1295,7 @@ where
                                                         }
                                                         continue;
                                                     }
+                                                    let speed_bps = speed_tracker.observe(&ev);
                                                     match ev {
                                                         TransferEvent::Failed(ref err) => {
                                                             failed_err = Some(err.clone());
@@ -1301,14 +1309,14 @@ where
                                                             completed = Some(summary.clone());
                                                             let sp = lock_unpoisoned(&cf).show_transfer_popup;
                                                             em(DaemonEvent::TransferUpdated(Some(
-                                                                map_transfer_event(&dl, &ev, sp, Some(key)),
+                                                                map_transfer_event(&dl, &ev, sp, Some(key), speed_bps),
                                                             )));
                                                             break;
                                                         }
                                                         _ => {
                                                             let sp = lock_unpoisoned(&cf).show_transfer_popup;
                                                             em(DaemonEvent::TransferUpdated(Some(
-                                                                map_transfer_event(&dl, &ev, sp, Some(key)),
+                                                                map_transfer_event(&dl, &ev, sp, Some(key), speed_bps),
                                                             )));
                                                         }
                                                     }
@@ -1352,6 +1360,7 @@ where
                                                     filename: first_name,
                                                     transferred: 0,
                                                     total: 1,
+                                                    speed_bps: None,
                                                     status: "已取消发送".into(),
                                                     done: true,
                                                     failed: false,
@@ -1395,6 +1404,7 @@ where
                                                 filename: first_name.clone(),
                                                 transferred: 0,
                                                 total: 1,
+                                                speed_bps: None,
                                                 status: err_msg.clone(),
                                                 done: true,
                                                 failed: true,
@@ -1449,6 +1459,7 @@ where
                                                 filename: last.filename,
                                                 transferred: 0,
                                                 total: 1,
+                                                speed_bps: None,
                                                 status: "已取消发送".into(),
                                                 done: true,
                                                 failed: false,
@@ -1483,6 +1494,7 @@ where
                                                 filename: "已取消接收".into(),
                                                 transferred: 0,
                                                 total: 1,
+                                                speed_bps: None,
                                                 status: "已取消接收".into(),
                                                 done: true,
                                                 failed: false,
@@ -2081,6 +2093,7 @@ where
             let mut session_ended = false;
             let recv_cancelled = Arc::new(AtomicBool::new(false));
             let mut active_guard: Option<ActiveReceiveGuard> = None;
+            let mut speed_tracker = TransferSpeedTracker::new();
             while let Ok(ev) = events.recv().await {
                 if matches!(ev, TransferEvent::WaitingForIncoming | TransferEvent::Preparing) {
                     continue;
@@ -2117,6 +2130,7 @@ where
                         receives: active_receives.clone(),
                     });
                 }
+                let speed_bps = speed_tracker.observe(&ev);
                 let show_popup = lock_unpoisoned(&cfg_r).show_transfer_popup;
                 if let TransferEvent::Failed(ref err) = ev {
                     if sess_r.is_closed()
@@ -2142,7 +2156,7 @@ where
                     };
                     tracing::error!("MiShare receive failed ({peer_r}): {err_display}");
                     emit_r(DaemonEvent::Log(format!("接收失败 ({peer_r})：{err_display}")));
-                    let mut snap = map_transfer_event(&dir_label, &ev, show_popup, Some(key));
+                    let mut snap = map_transfer_event(&dir_label, &ev, show_popup, Some(key), speed_bps);
                     snap.status = err_display.clone();
                     emit_r(DaemonEvent::TransferUpdated(Some(snap)));
                     record_history(
@@ -2167,6 +2181,7 @@ where
                     &ev,
                     show_popup,
                     Some(key),
+                    speed_bps,
                 ))));
                 if let TransferEvent::Complete(ref summary) = ev {
                     let cur_dest = lock_unpoisoned(&cfg_r).receive_dir.clone();
@@ -2492,11 +2507,87 @@ where
     })
 }
 
+/// Sliding-window real-time transfer rate estimator (bytes/sec) over a 1.5s window.
+#[derive(Debug)]
+struct TransferSpeedTracker {
+    window: Duration,
+    samples: VecDeque<(Instant, u64)>,
+    last_speed_bps: Option<u64>,
+}
+
+impl TransferSpeedTracker {
+    fn new() -> Self {
+        Self {
+            window: Duration::from_millis(1500),
+            samples: VecDeque::with_capacity(32),
+            last_speed_bps: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.samples.clear();
+        self.last_speed_bps = None;
+    }
+
+    fn observe(&mut self, ev: &TransferEvent) -> Option<u64> {
+        self.observe_at(Instant::now(), ev)
+    }
+
+    fn observe_at(&mut self, now: Instant, ev: &TransferEvent) -> Option<u64> {
+        match ev {
+            TransferEvent::Preparing
+            | TransferEvent::WaitingForIncoming
+            | TransferEvent::WaitingForPhone
+            | TransferEvent::Offer(_) => {
+                self.reset();
+                None
+            }
+            TransferEvent::Progress { transferred, .. } => self.record_at(now, *transferred),
+            TransferEvent::FileComplete(_) => self.last_speed_bps,
+            TransferEvent::Complete(_) | TransferEvent::Cancelled | TransferEvent::Failed(_) => {
+                self.reset();
+                None
+            }
+        }
+    }
+
+    fn record_at(&mut self, now: Instant, transferred: u64) -> Option<u64> {
+        if let Some(&(prev_t, prev_b)) = self.samples.back() {
+            if transferred < prev_b {
+                self.reset();
+            } else if now < prev_t {
+                return self.last_speed_bps;
+            }
+        }
+        self.samples.push_back((now, transferred));
+
+        while self.samples.len() > 2 {
+            let next_t = self.samples[1].0;
+            if now.saturating_duration_since(next_t) >= self.window {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        if let Some(&(old_t, old_b)) = self.samples.front() {
+            let dt = now.saturating_duration_since(old_t);
+            if dt >= Duration::from_millis(50) {
+                let db = transferred.saturating_sub(old_b);
+                let bps = ((db as f64) / dt.as_secs_f64()).round() as u64;
+                self.last_speed_bps = Some(bps);
+            }
+        }
+        self.last_speed_bps
+    }
+}
+
 fn map_transfer_event(
     direction: &str,
     ev: &TransferEvent,
     show_popup: bool,
     peer_key: Option<PeerKey>,
+    speed_bps: Option<u64>,
 ) -> TransferSnapshot {
     match ev {
         TransferEvent::Preparing => TransferSnapshot {
@@ -2504,6 +2595,7 @@ fn map_transfer_event(
             filename: "正在准备…".into(),
             transferred: 0,
             total: 1,
+            speed_bps: None,
             status: "准备中".into(),
             done: false,
             failed: false,
@@ -2516,6 +2608,7 @@ fn map_transfer_event(
             filename: "等待对端发送".into(),
             transferred: 0,
             total: 1,
+            speed_bps: None,
             status: "等待中".into(),
             done: false,
             failed: false,
@@ -2528,6 +2621,7 @@ fn map_transfer_event(
             filename: "等待对端确认接收…".into(),
             transferred: 0,
             total: 1,
+            speed_bps: None,
             status: "等待确认".into(),
             done: false,
             failed: false,
@@ -2543,6 +2637,7 @@ fn map_transfer_event(
                 .unwrap_or_else(|| "文件".into()),
             transferred: 0,
             total: files.iter().map(|f| f.size).sum::<u64>().max(1),
+            speed_bps: None,
             status: format!("共 {} 个文件", files.len()),
             done: false,
             failed: false,
@@ -2561,6 +2656,7 @@ fn map_transfer_event(
             filename: filename.clone(),
             transferred: *transferred,
             total: (*total).max(1),
+            speed_bps,
             status: format!("正在传输 ({file_index}/{file_count})"),
             done: false,
             failed: false,
@@ -2573,6 +2669,7 @@ fn map_transfer_event(
             filename: f.info.name.clone(),
             transferred: f.info.size,
             total: f.info.size.max(1),
+            speed_bps,
             status: "文件已完成".into(),
             done: false,
             failed: false,
@@ -2585,6 +2682,7 @@ fn map_transfer_event(
             filename: format!("已完成 {} 个文件", s.files.len()),
             transferred: s.bytes,
             total: s.bytes.max(1),
+            speed_bps: None,
             status: "传输完成".into(),
             done: true,
             failed: false,
@@ -2597,6 +2695,7 @@ fn map_transfer_event(
             filename: "已取消".into(),
             transferred: 0,
             total: 1,
+            speed_bps: None,
             status: "已取消".into(),
             done: true,
             failed: false,
@@ -2609,6 +2708,7 @@ fn map_transfer_event(
             filename: "传输失败".into(),
             transferred: 0,
             total: 1,
+            speed_bps: None,
             status: e.clone(),
             done: true,
             failed: true,
@@ -2658,6 +2758,21 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
     } else {
         format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+pub fn format_speed(bytes_per_sec: u64) -> String {
+    if bytes_per_sec < 1024 {
+        format!("{bytes_per_sec} B/s")
+    } else if bytes_per_sec < 1024 * 1024 {
+        format!("{:.1} KB/s", bytes_per_sec as f64 / 1024.0)
+    } else if bytes_per_sec < 1024 * 1024 * 1024 {
+        format!("{:.1} MB/s", bytes_per_sec as f64 / (1024.0 * 1024.0))
+    } else {
+        format!(
+            "{:.2} GB/s",
+            bytes_per_sec as f64 / (1024.0 * 1024.0 * 1024.0)
+        )
     }
 }
 
@@ -2738,10 +2853,78 @@ mod tests {
 
     #[test]
     fn cancelled_transfer_event_maps_as_non_failed_cancelled_snapshot() {
-        let snap = map_transfer_event("发送 → Xiaomi 17 Pro", &TransferEvent::Cancelled, true, None);
+        let snap = map_transfer_event(
+            "发送 → Xiaomi 17 Pro",
+            &TransferEvent::Cancelled,
+            true,
+            None,
+            None,
+        );
         assert!(snap.done);
         assert!(!snap.failed);
         assert!(snap.cancelled);
+        assert!(snap.speed_bps.is_none());
+    }
+
+    #[test]
+    fn speed_tracker_computes_sliding_window_rate_and_resets_cleanly() {
+        let mut tracker = TransferSpeedTracker::new();
+        let t0 = Instant::now();
+        let mib = 1024 * 1024;
+
+        // First progress sample anchors the window without emitting a burst spike.
+        let p0 = TransferEvent::Progress {
+            filename: "rom.zip".into(),
+            transferred: 5 * mib,
+            total: 1000 * mib,
+            file_index: 1,
+            file_count: 1,
+        };
+        assert_eq!(tracker.observe_at(t0, &p0), None);
+
+        // 100ms later, +6 MiB => ~60 MiB/s.
+        let p1 = TransferEvent::Progress {
+            filename: "rom.zip".into(),
+            transferred: 11 * mib,
+            total: 1000 * mib,
+            file_index: 1,
+            file_count: 1,
+        };
+        let speed1 = tracker
+            .observe_at(t0 + Duration::from_millis(100), &p1)
+            .expect("speed after 100ms");
+        assert!((speed1 as i64 - (60 * mib) as i64).abs() < mib as i64);
+
+        // After 2.5s of steady 20 MiB/s, the 1.5s sliding window drops old 60 MiB/s samples.
+        let mut bytes = 11 * mib;
+        let mut last = None;
+        for step in 1..=25 {
+            bytes += 2 * mib; // 2 MiB per 100ms = 20 MiB/s
+            let ev = TransferEvent::Progress {
+                filename: "rom.zip".into(),
+                transferred: bytes,
+                total: 1000 * mib,
+                file_index: 1,
+                file_count: 1,
+            };
+            last = tracker.observe_at(t0 + Duration::from_millis(100 + step * 100), &ev);
+        }
+        let steady = last.expect("steady speed");
+        assert!((steady as i64 - (20 * mib) as i64).abs() < mib as i64);
+
+        // Terminal events clear speed.
+        assert_eq!(
+            tracker.observe_at(t0 + Duration::from_secs(3), &TransferEvent::Cancelled),
+            None
+        );
+    }
+
+    #[test]
+    fn format_speed_formats_units_cleanly() {
+        assert_eq!(format_speed(512), "512 B/s");
+        assert_eq!(format_speed(1536), "1.5 KB/s");
+        assert_eq!(format_speed(64 * 1024 * 1024 + 819 * 1024), "64.8 MB/s");
+        assert_eq!(format_speed(1024 * 1024 * 1024), "1.00 GB/s");
     }
 
     #[test]

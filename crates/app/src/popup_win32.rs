@@ -4,6 +4,8 @@
 //! zero alpha holes, razor-sharp on 100%-250% scaling), ~0.5 MB RAM, never steals focus.
 
 use crate::daemon::TransferSnapshot;
+#[cfg(any(target_os = "windows", test))]
+use crate::daemon::{format_bytes, format_speed};
 
 #[derive(Clone, Debug)]
 pub struct ClipboardToastPayload {
@@ -20,9 +22,50 @@ pub enum PopupUpdate {
     Clipboard(ClipboardToastPayload),
 }
 
+/// Formats `(top_right_pct, bottom_left_detail, bottom_right_speed)` for the floating transfer card.
+#[cfg(any(target_os = "windows", test))]
+fn format_transfer_popup_meta(tr: &TransferSnapshot, ratio: f32) -> (String, String, Option<String>) {
+    let top_right = if tr.failed {
+        "失败".to_string()
+    } else if tr.cancelled {
+        "已取消".to_string()
+    } else if tr.done {
+        "100%".to_string()
+    } else {
+        format!("{}%", (ratio * 100.0).round() as i32)
+    };
+
+    let detail_left = if tr.failed || tr.cancelled {
+        tr.status.clone()
+    } else if tr.done {
+        if tr.total > 1 {
+            format!("{} · {}", tr.status, format_bytes(tr.transferred))
+        } else {
+            tr.status.clone()
+        }
+    } else if tr.total > 1 {
+        format!(
+            "{} · {} / {}",
+            tr.status,
+            format_bytes(tr.transferred),
+            format_bytes(tr.total)
+        )
+    } else {
+        tr.status.clone()
+    };
+
+    let speed_right = if tr.done {
+        None
+    } else {
+        tr.speed_bps.filter(|&bps| bps > 0).map(format_speed)
+    };
+
+    (top_right, detail_left, speed_right)
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::{ClipboardToastPayload, PopupUpdate};
+    use super::{ClipboardToastPayload, PopupUpdate, format_transfer_popup_meta};
     use crate::daemon::TransferSnapshot;
     use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
     use std::{
@@ -994,7 +1037,7 @@ mod imp {
     fn render_transfer(hwnd: isize, tr: &TransferSnapshot, bottom_offset: i32) {
         let (wa, s) = work_area_and_scale();
         let pad = (12.0 * s).round() as i32;
-        let max_card_w = ((wa.right - wa.left) as f32 - 48.0 * s).clamp(380.0 * s, 560.0 * s);
+        let max_card_w = ((wa.right - wa.left) as f32 - 48.0 * s).clamp(416.0 * s, 560.0 * s);
         let (badge_label, peer_label) = split_transfer_direction(&tr.direction);
         let badge_px = 13.5 * s;
         let peer_px = 15.5 * s;
@@ -1002,9 +1045,9 @@ mod imp {
         let peer_w = text_width_est(&peer_label, peer_px);
         // Reserve full room for pill + full bold device model name + close button so nothing clips.
         let card_w = (16.0 * s + badge_w + 10.0 * s + peer_w + 56.0 * s)
-            .clamp(396.0 * s, max_card_w)
+            .clamp(416.0 * s, max_card_w)
             .round();
-        let card_h = (116.0 * s).round();
+        let card_h = (134.0 * s).round();
         let w = card_w as i32 + pad * 2;
         let h = card_h as i32 + pad * 2;
         let radius = 12.0 * s;
@@ -1095,40 +1138,34 @@ mod imp {
         } else {
             (tr.transferred as f32 / tr.total.max(1) as f32).clamp(0.0, 1.0)
         };
-        let right_label = if tr.failed || tr.cancelled {
-            tr.status.clone()
-        } else if tr.done {
-            format!("{} · 100%", tr.status)
-        } else {
-            format!("{} · {}%", tr.status, (ratio * 100.0).round() as i32)
-        };
+        let (pct_right, detail_left, speed_right) = format_transfer_popup_meta(tr, ratio);
         let right_px = 14.0 * s;
-        let right_w = text_width_est(&right_label, right_px)
-            .min(card_w * 0.56)
-            .max(54.0 * s);
+        let right_w = text_width_est(&pct_right, right_px)
+            .min(card_w * 0.32)
+            .max(40.0 * s);
 
-        // Filename (left) + status/pct (right)
+        // Row 2: Filename (left) + compact percentage / terminal state (right)
         cv.draw_text(
             &tr.filename,
             Rect {
                 left: (l + 16.0 * s) as i32,
-                top: (t + 48.0 * s) as i32,
+                top: (t + 47.0 * s) as i32,
                 right: (l + card_w - 22.0 * s - right_w) as i32,
-                bottom: (t + 74.0 * s) as i32,
+                bottom: (t + 71.0 * s) as i32,
             },
-            (15.5 * s).round() as i32,
+            (15.0 * s).round() as i32,
             true,
             if tr.failed { (185, 28, 28) } else { (30, 41, 59) },
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
         cv.draw_text(
-            &right_label,
+            &pct_right,
             Rect {
                 left: (l + card_w - 16.0 * s - right_w) as i32,
-                top: (t + 48.0 * s) as i32,
+                top: (t + 47.0 * s) as i32,
                 right: (l + card_w - 16.0 * s) as i32,
-                bottom: (t + 74.0 * s) as i32,
+                bottom: (t + 71.0 * s) as i32,
             },
             right_px.round() as i32,
             true,
@@ -1136,9 +1173,9 @@ mod imp {
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
-        // Smooth rounded progress bar
+        // Row 3: Smooth rounded progress bar
         let bar_l = l + 16.0 * s;
-        let bar_t = t + 86.0 * s;
+        let bar_t = t + 79.0 * s;
         let bar_w = card_w - 32.0 * s;
         let bar_h = 8.0 * s;
         cv.fill_round_rect(bar_l, bar_t, bar_w, bar_h, bar_h * 0.5, (226, 232, 240));
@@ -1152,6 +1189,49 @@ mod imp {
                 accent,
             );
         }
+
+        // Row 4: Status & bytes progress (left) + real-time transfer rate (right)
+        let meta_px = 13.0 * s;
+        let speed_px = 13.5 * s;
+        let meta_color = if tr.failed {
+            (185, 28, 28)
+        } else {
+            (100, 116, 139)
+        };
+        let speed_reserved = if let Some(ref spd) = speed_right {
+            let sw = (text_width_est(spd, speed_px) + 6.0 * s)
+                .min(card_w * 0.42)
+                .max(60.0 * s);
+            cv.draw_text(
+                spd,
+                Rect {
+                    left: (l + card_w - 16.0 * s - sw) as i32,
+                    top: (t + 95.0 * s) as i32,
+                    right: (l + card_w - 16.0 * s) as i32,
+                    bottom: (t + 119.0 * s) as i32,
+                },
+                speed_px.round() as i32,
+                true,
+                accent,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            sw + 10.0 * s
+        } else {
+            0.0
+        };
+        cv.draw_text(
+            &detail_left,
+            Rect {
+                left: (l + 16.0 * s) as i32,
+                top: (t + 95.0 * s) as i32,
+                right: (l + card_w - 16.0 * s - speed_reserved) as i32,
+                bottom: (t + 119.0 * s) as i32,
+            },
+            meta_px.round() as i32,
+            false,
+            meta_color,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
 
         let margin = (14.0 * s).round() as i32;
         let x = (wa.right - w - margin + pad).max(wa.left + 8);
@@ -1494,7 +1574,7 @@ mod imp {
                         Ok(PopupUpdate::Clipboard(payload)) => {
                             let (_, s) = work_area_and_scale();
                             let offset = if active_transfer.is_some() {
-                                (128.0 * s).round() as i32
+                                (146.0 * s).round() as i32
                             } else {
                                 0
                             };
@@ -1545,6 +1625,42 @@ pub fn spawn_popup_thread() -> std::sync::mpsc::Sender<PopupUpdate> {
             }
         });
     tx
+}
+
+#[cfg(test)]
+mod meta_tests {
+    use super::*;
+
+    #[test]
+    fn format_transfer_popup_meta_includes_bytes_and_live_speed() {
+        let tr = TransferSnapshot {
+            direction: "来自 Xiaomi 17 Pro".into(),
+            filename: "fuxi-ota_full-OS4.0.2.0.zip".into(),
+            transferred: 1_048_576_000,
+            total: 7_484_115_353,
+            speed_bps: Some(67_947_724),
+            status: "正在传输 (1/1)".into(),
+            done: false,
+            failed: false,
+            cancelled: false,
+            show_popup: true,
+            peer_key: None,
+        };
+        let (pct, detail, speed) = format_transfer_popup_meta(&tr, 0.14);
+        assert_eq!(pct, "14%");
+        assert!(detail.contains("正在传输 (1/1)"));
+        assert!(detail.contains("MB"));
+        assert!(detail.contains("GB"));
+        assert_eq!(speed.as_deref(), Some("64.8 MB/s"));
+
+        let mut done_tr = tr.clone();
+        done_tr.done = true;
+        done_tr.status = "传输完成".into();
+        let (done_pct, done_detail, done_speed) = format_transfer_popup_meta(&done_tr, 1.0);
+        assert_eq!(done_pct, "100%");
+        assert!(done_detail.contains("传输完成"));
+        assert!(done_speed.is_none());
+    }
 }
 
 #[cfg(all(test, target_os = "windows"))]
