@@ -315,6 +315,8 @@ pub struct MirrorAudioPipeline {
     frames_decoded: Arc<AtomicU64>,
     last_error: Arc<Mutex<Option<String>>>,
     decode_errors: u64,
+    consecutive_decode_errors: u32,
+    skipped_config_logged: bool,
     current_scale: f64,
     first_frame_logged: bool,
 }
@@ -351,6 +353,8 @@ impl MirrorAudioPipeline {
             frames_decoded,
             last_error,
             decode_errors: 0,
+            consecutive_decode_errors: 0,
+            skipped_config_logged: false,
             current_scale,
             first_frame_logged: false,
         }
@@ -405,10 +409,39 @@ impl MirrorAudioPipeline {
                 let frames = extract_adts_frames(&mut self.adts_carry, &unit.data);
                 let mut total_frames = 0usize;
                 for (hdr, raw_au) in frames {
+                    // Android MediaCodec (Xiaomi WFD) wraps its initial 2-byte CSD-0
+                    // AudioSpecificConfig (e.g. `0x11 0x90` for 48kHz stereo AAC-LC) in an
+                    // ADTS header. Feeding that 2-byte config packet into symphonia's
+                    // `AacDecoder` parses `000` as `ID_SCE`, permanently poisoning
+                    // `pairs[0].is_pair = false` so every subsequent real stereo CPE frame
+                    // fails at `symphonia_codec_aac::aac::set_pair`.
+                    if raw_au.len() <= 2 {
+                        if !self.skipped_config_logged {
+                            self.skipped_config_logged = true;
+                            tracing::info!(
+                                "[audio] skipping {}-byte ADTS codec-config packet (rate={}Hz ch={})",
+                                raw_au.len(),
+                                hdr.sample_rate,
+                                hdr.channels
+                            );
+                        }
+                        continue;
+                    }
                     match self.decode_aac_frame(hdr, &raw_au) {
-                        Ok(n) => total_frames += n,
+                        Ok(n) => {
+                            self.consecutive_decode_errors = 0;
+                            total_frames += n;
+                        }
                         Err(err) => {
                             self.decode_errors += 1;
+                            self.consecutive_decode_errors =
+                                self.consecutive_decode_errors.saturating_add(1);
+                            // Recreate symphonia's AacDecoder if a malformed/config packet
+                            // failed before the stream locked (or after repeated failures)
+                            // so `AacDecoder.pairs` can never stay permanently poisoned.
+                            if !self.first_frame_logged || self.consecutive_decode_errors >= 2 {
+                                self.decoder = None;
+                            }
                             if self.decode_errors <= 5 || self.decode_errors.is_multiple_of(100) {
                                 tracing::warn!(
                                     "[audio] AAC decode error #{}: rate={}Hz ch={} len={} err={err:#}",
@@ -835,5 +868,48 @@ mod tests {
         });
         assert_eq!(decoded_frames, 1024);
         assert_eq!(frames.load(Ordering::Relaxed), 1024);
+    }
+
+    #[test]
+    fn aac_pipeline_recovers_after_leading_csd0_and_malformed_packets() {
+        let silent_cpe = [0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C];
+
+        // Case 1: Leading 2-byte MediaCodec CSD-0 AudioSpecificConfig (`0x11 0x90` for 48kHz stereo
+        // AAC-LC) wrapped in an ADTS header, followed by real stereo CPE frames.
+        let mut stream = make_adts_frame(&[0x11, 0x90]);
+        stream.extend_from_slice(&make_adts_frame(&silent_cpe));
+        stream.extend_from_slice(&make_adts_frame(&silent_cpe));
+
+        let frames = Arc::new(AtomicU64::new(0));
+        let mut pipe = MirrorAudioPipeline::new(
+            Arc::new(AtomicU32::new(DEFAULT_MIRROR_VOLUME_BP)),
+            Arc::new(AtomicBool::new(false)),
+            frames.clone(),
+            Arc::new(Mutex::new(None)),
+        );
+        let decoded = pipe.push_unit(&AudioAccessUnit {
+            codec: AudioCodec::AacAdts,
+            data: stream,
+        });
+        assert_eq!(decoded, 2048);
+        assert_eq!(pipe.decode_errors, 0);
+
+        // Case 2: Malformed 3-byte packet starting with ID_SCE (`000`) before first valid frame
+        // must drop the poisoned AacDecoder instead of rejecting all subsequent CPE frames.
+        let mut bad_then_good = make_adts_frame(&[0x00, 0x12, 0x34]);
+        bad_then_good.extend_from_slice(&make_adts_frame(&silent_cpe));
+        let frames2 = Arc::new(AtomicU64::new(0));
+        let mut pipe2 = MirrorAudioPipeline::new(
+            Arc::new(AtomicU32::new(DEFAULT_MIRROR_VOLUME_BP)),
+            Arc::new(AtomicBool::new(false)),
+            frames2.clone(),
+            Arc::new(Mutex::new(None)),
+        );
+        let decoded2 = pipe2.push_unit(&AudioAccessUnit {
+            codec: AudioCodec::AacAdts,
+            data: bad_then_good,
+        });
+        assert_eq!(decoded2, 1024);
+        assert_eq!(frames2.load(Ordering::Relaxed), 1024);
     }
 }

@@ -24,10 +24,11 @@ use crate::{
 };
 use anyhow::Result;
 use gpui_kit::{
-    App, AppContext as _, Bounds, Context, Entity, ExternalPaths, Image, ImageFormat,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, TaskExt as _,
-    TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, div, point,
+    App, AppContext as _, Bounds, ClipboardItem, Context, Entity, ExternalPaths, Image,
+    ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, ObjectFit,
+    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Subscription, Task, TaskExt as _, TitlebarOptions, Window,
+    WindowBounds, WindowControlArea, WindowOptions, div, img, point,
     prelude::FluentBuilder as _, px, size,
     component::{
         StyledExt as _, h_flex,
@@ -52,17 +53,23 @@ use wake::WakeSignal;
 pub const MAIN_WINDOW_TITLE: &str = "HyperDrop";
 pub const SEND_WINDOW_TITLE: &str = "用 HyperDrop 发送";
 
-const MAIN_COMPACT_W: f32 = 500.0;
-const MAIN_COMPACT_H: f32 = 690.0;
-const MAIN_EXPANDED_W: f32 = 780.0;
-const MAIN_EXPANDED_H: f32 = 670.0;
+const MAIN_DEFAULT_W: f32 = 860.0;
+const MAIN_DEFAULT_H: f32 = 620.0;
 const SEND_W: f32 = 432.0;
 const SEND_H_CONTEXT: f32 = 560.0;
 const SEND_H_INAPP: f32 = 595.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceViewMode {
+    Hub,
+    List,
+    Radar,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavPage {
     Home,
+    TransferHub,
     Plugins,
     General,
     Transfer,
@@ -76,6 +83,7 @@ impl NavPage {
     pub fn slug(self) -> &'static str {
         match self {
             NavPage::Home => "home",
+            NavPage::TransferHub => "files",
             NavPage::Plugins => "plugins",
             NavPage::General => "settings",
             NavPage::Transfer => "transfer",
@@ -88,6 +96,7 @@ impl NavPage {
 
     pub fn from_slug(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "files" | "file-transfer" | "share" => NavPage::TransferHub,
             "plugins" | "plugin" | "extensions" => NavPage::Plugins,
             "settings" | "general" => NavPage::General,
             "transfer" | "clipboard" => NavPage::Transfer,
@@ -99,8 +108,29 @@ impl NavPage {
         }
     }
 
-    pub fn is_settings_section(self) -> bool {
-        self != NavPage::Home
+    pub fn is_settings_page(self) -> bool {
+        matches!(
+            self,
+            NavPage::General
+                | NavPage::Transfer
+                | NavPage::Account
+                | NavPage::Diagnostics
+                | NavPage::About
+        )
+    }
+
+    pub fn header_title(self) -> &'static str {
+        match self {
+            NavPage::Home => "设备",
+            NavPage::TransferHub => "文件互传",
+            NavPage::Plugins => "扩展插件",
+            NavPage::History => "传输历史",
+            NavPage::General
+            | NavPage::Transfer
+            | NavPage::Account
+            | NavPage::Diagnostics
+            | NavPage::About => "设置",
+        }
     }
 }
 
@@ -143,7 +173,8 @@ pub struct DeviceIssue {
 pub struct HyperDropApp {
     pub(crate) is_send_window: bool,
     pub(crate) page: NavPage,
-    pub(crate) sidebar_expanded: bool,
+    pub(crate) last_settings_page: NavPage,
+    pub(crate) device_view: DeviceViewMode,
     pub(crate) config: AppConfig,
     pub(crate) account: Option<AccountRecord>,
     pub(crate) avatar_image: Option<Arc<Image>>,
@@ -162,6 +193,8 @@ pub struct HyperDropApp {
     pub(crate) history: Vec<TransferRecord>,
     pub(crate) recent_tab: RecentTab,
     pub(crate) history_filter: HistoryFilter,
+    pub(crate) selected_history_idx: Option<usize>,
+    pub(crate) history_notice: Option<String>,
     pub(crate) send_queue: Vec<PathBuf>,
     pub(crate) send_mode: SendUiMode,
     pub(crate) send_awaiting_result: bool,
@@ -222,7 +255,16 @@ impl HyperDropApp {
             WindowKind::Main(p) => (false, p, Vec::new(), SendUiMode::InApp),
             WindowKind::Send { files, mode } => (true, NavPage::Home, files, mode),
         };
-        let sidebar_expanded = !is_send_window && initial_page.is_settings_section();
+        let last_settings_page = if initial_page.is_settings_page() {
+            initial_page
+        } else {
+            NavPage::General
+        };
+        let device_view = if config.prefer_list_view {
+            DeviceViewMode::List
+        } else {
+            DeviceViewMode::Hub
+        };
 
         let initial_dev_name = config.device_name.clone();
         let device_name_input = cx.new(|cx| {
@@ -493,7 +535,8 @@ impl HyperDropApp {
         let mut app = Self {
             is_send_window,
             page: initial_page,
-            sidebar_expanded,
+            last_settings_page,
+            device_view,
             config,
             account,
             avatar_image: None,
@@ -505,15 +548,15 @@ impl HyperDropApp {
             devices: devices.clone(),
             connected_peers,
             phone_statuses: initial_phone_statuses,
-            selected_peer: preview_mode
-                .then(|| devices.first().map(|d| (d.ip, d.port)))
-                .flatten(),
+            selected_peer: devices.first().map(|d| (d.ip, d.port)),
             peer_errors: std::collections::BTreeMap::new(),
             inspecting_peer_error: None,
             recipient_modal: None,
             history,
             recent_tab: RecentTab::Received,
             history_filter: HistoryFilter::All,
+            selected_history_idx: None,
+            history_notice: None,
             send_queue: initial_files,
             send_mode,
             send_awaiting_result: false,
@@ -692,6 +735,13 @@ impl HyperDropApp {
                     &mut self.peer_errors,
                     &mut self.inspecting_peer_error,
                 );
+                if self.selected_peer.is_none() && !d.is_empty() {
+                    let preferred = d
+                        .iter()
+                        .find(|dev| self.connected_peers.contains(&(dev.ip, dev.port)))
+                        .or_else(|| d.first());
+                    self.selected_peer = preferred.map(|dev| (dev.ip, dev.port));
+                }
                 self.devices = d;
             }
             DaemonEvent::ConnectedPeersUpdated(peers) => self.connected_peers = peers,
@@ -902,10 +952,12 @@ impl HyperDropApp {
         cx: &mut Context<Self>,
     ) {
         self.page = target;
-        let should_expand = target.is_settings_section();
-        if self.sidebar_expanded != should_expand {
-            self.sidebar_expanded = should_expand;
-            self.resize_main_window(window);
+        if target.is_settings_page() {
+            self.last_settings_page = target;
+        }
+        if target != NavPage::History {
+            self.selected_history_idx = None;
+            self.history_notice = None;
         }
         if target == NavPage::Diagnostics {
             self.run_diagnostics(window, cx);
@@ -920,22 +972,129 @@ impl HyperDropApp {
         cx.notify();
     }
 
-    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sidebar_expanded = !self.sidebar_expanded;
-        self.resize_main_window(window);
+    pub(crate) fn set_device_view(&mut self, view: DeviceViewMode, cx: &mut Context<Self>) {
+        if self.device_view != view {
+            self.device_view = view;
+            self.config.prefer_list_view = matches!(view, DeviceViewMode::List);
+            self.save_config();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn filtered_history_records(&self) -> Vec<TransferRecord> {
+        self.history
+            .iter()
+            .filter(|r| match self.history_filter {
+                HistoryFilter::All => true,
+                HistoryFilter::Received => !r.is_sent,
+                HistoryFilter::Sent => r.is_sent,
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn delete_history_entry(&mut self, id: String, cx: &mut Context<Self>) {
+        self.history.retain(|r| r.id != id);
+        let remaining = self.filtered_history_records().len();
+        self.selected_history_idx = match self.selected_history_idx {
+            Some(_) if remaining == 0 => None,
+            Some(idx) => Some(idx.min(remaining - 1)),
+            None => None,
+        };
+        self.history_notice = Some("已删除该条传输记录".into());
+        if !self.preview_mode {
+            self.send_cmd(DaemonCommand::DeleteHistoryEntry(id));
+        }
         cx.notify();
     }
 
-    fn resize_main_window(&self, window: &mut Window) {
-        if self.is_send_window {
+    fn handle_app_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.recipient_modal.is_some() {
+            recipient_modal::handle_modal_key_down(self, event, window, cx);
             return;
         }
-        let (w, h) = if self.sidebar_expanded {
-            (MAIN_EXPANDED_W, MAIN_EXPANDED_H)
-        } else {
-            (MAIN_COMPACT_W, MAIN_COMPACT_H)
-        };
-        window.resize(size(px(w), px(h)));
+        if self.is_send_window || self.page != NavPage::History {
+            return;
+        }
+        let filtered = self.filtered_history_records();
+        if filtered.is_empty() {
+            self.selected_history_idx = None;
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let ctrl_or_cmd = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        match key {
+            "up" | "k" => {
+                let next = match self.selected_history_idx {
+                    Some(i) => i.saturating_sub(1),
+                    None => filtered.len().saturating_sub(1),
+                };
+                self.selected_history_idx = Some(next);
+                self.history_notice = None;
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "down" | "j" => {
+                let next = match self.selected_history_idx {
+                    Some(i) => (i + 1).min(filtered.len() - 1),
+                    None => 0,
+                };
+                self.selected_history_idx = Some(next);
+                self.history_notice = None;
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "enter" => {
+                if let Some(idx) = self.selected_history_idx
+                    && let Some(rec) = filtered.get(idx)
+                {
+                    if !rec.failed && rec.path.exists() {
+                        cx.open_with_system(&rec.path);
+                        self.history_notice = Some(format!("已打开：{}", rec.display_title()));
+                    } else {
+                        let copy_text = rec.path.display().to_string();
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text));
+                        self.history_notice = Some(format!("已复制路径：{}", rec.display_title()));
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            "c" if ctrl_or_cmd => {
+                if let Some(idx) = self.selected_history_idx
+                    && let Some(rec) = filtered.get(idx)
+                {
+                    let copy_text = rec.path.display().to_string();
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_text));
+                    self.history_notice = Some(format!("已复制文件路径：{}", rec.display_title()));
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            "delete" | "backspace" => {
+                if let Some(idx) = self.selected_history_idx
+                    && let Some(rec) = filtered.get(idx)
+                {
+                    let id = rec.id.clone();
+                    self.delete_history_entry(id, cx);
+                    cx.stop_propagation();
+                }
+            }
+            "escape" => {
+                if self.selected_history_idx.is_some() {
+                    self.selected_history_idx = None;
+                    self.history_notice = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
     }
 
     pub(crate) fn set_theme_mode(
@@ -1878,140 +2037,25 @@ impl HyperDropApp {
         }
     }
 
-    fn render_chrome_bar(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_window_controls(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let theme_icon = match self.config.theme_mode {
             ThemePreference::System => AppIcon::Monitor,
             ThemePreference::Light => AppIcon::Sun,
             ThemePreference::Dark => AppIcon::Moon,
         };
 
-        let (dot_color, status_text, status_bg, status_fg) = if self.account.is_none() {
-            (pal.amber, "未登录".to_string(), pal.amber_soft, pal.amber)
-        } else if !self.connected_peers.is_empty() {
-            (
-                pal.green,
-                format!("已就绪 · {}", self.connected_peers.len()),
-                pal.green_soft,
-                pal.green_text,
-            )
-        } else {
-            (pal.accent, "搜索中".to_string(), pal.accent_soft, pal.accent)
-        };
-
-        let bar = h_flex()
-            .w_full()
-            .h(px(42.0))
-            .flex_shrink_0()
-            .bg(pal.canvas_bg)
-            .border_b_1()
-            .border_color(pal.divider)
-            .items_center()
-            .pl(px(10.0));
-
-        // Left interactive cluster (explicitly outside WindowControlArea::Drag).
-        let mut left = h_flex().items_center().gap(px(8.0));
-        if !self.is_send_window {
-            left = left.child(
-                div()
-                    .id("chrome-sidebar-toggle")
-                    .h(px(28.0))
-                    .w(px(28.0))
-                    .rounded(px(7.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(pal.card_hover))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_sidebar(window, cx);
-                    }))
-                    .child(
-                        theme::icon(AppIcon::Menu)
-                            .size(px(15.0))
-                            .text_color(pal.text_secondary),
-                    ),
-            );
-        }
-
-        left = left
-            .child(
-                div()
-                    .h(px(22.0))
-                    .w(px(22.0))
-                    .rounded(px(6.0))
-                    .bg(pal.accent)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        theme::icon(AppIcon::Zap)
-                            .size(px(13.0))
-                            .text_color(pal.accent_fg),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .font_bold()
-                    .text_color(pal.text_primary)
-                    .child(if self.is_send_window {
-                        SEND_WINDOW_TITLE
-                    } else {
-                        MAIN_WINDOW_TITLE
-                    }),
-            );
-
-        if !self.is_send_window {
-            left = left.child(
-                div()
-                    .id("chrome-status-pill")
-                    .px(px(8.0))
-                    .py(px(2.5))
-                    .rounded_full()
-                    .bg(status_bg)
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.account.is_none() {
-                            this.navigate_to(NavPage::Account, window, cx);
-                            this.start_qr_login(cx);
-                        } else {
-                            this.navigate_to(NavPage::Home, window, cx);
-                        }
-                    }))
-                    .child(div().h(px(6.0)).w(px(6.0)).rounded_full().bg(dot_color))
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .font_semibold()
-                            .text_color(status_fg)
-                            .child(status_text),
-                    ),
-            );
-        }
-
-        // Middle drag spacer — the ONLY element with WindowControlArea::Drag on Windows/Linux!
-        let drag_spacer = div()
-            .flex_1()
-            .h_full()
-            .window_control_area(WindowControlArea::Drag);
-
-        // Right controls: Theme cycle button + Windows/Linux native minimize/close buttons.
         #[allow(unused_mut)]
-        let mut right = h_flex().h_full().items_center().gap(px(2.0)).child(
+        let mut right = h_flex().flex_shrink_0().h_full().items_center().gap(px(4.0)).child(
             div()
                 .id("chrome-theme-cycle")
                 .h(px(28.0))
                 .w(px(28.0))
-                .mr(px(4.0))
-                .rounded(px(7.0))
+                .rounded_full()
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .hover(move |s| s.bg(pal.card_hover))
+                .hover(move |s| s.bg(pal.subtle_btn_hover))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.cycle_theme_mode(window, cx);
                 }))
@@ -2028,34 +2072,36 @@ impl HyperDropApp {
                 .child(
                     div()
                         .id("chrome-win-min")
-                        .h_full()
-                        .w(px(38.0))
+                        .h(px(28.0))
+                        .w(px(28.0))
+                        .rounded_full()
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
                         .window_control_area(WindowControlArea::Min)
-                        .hover(move |s| s.bg(pal.card_hover))
+                        .hover(move |s| s.bg(pal.subtle_btn_hover))
                         .child(
                             theme::icon(AppIcon::WindowMinimize)
-                                .size(px(13.0))
+                                .size(px(12.5))
                                 .text_color(pal.text_secondary),
                         ),
                 )
                 .child(
                     div()
                         .id("chrome-win-close")
-                        .h_full()
-                        .w(px(38.0))
+                        .h(px(28.0))
+                        .w(px(28.0))
+                        .rounded_full()
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
                         .window_control_area(WindowControlArea::Close)
-                        .hover(move |s| s.bg(pal.red_soft))
+                        .hover(move |s| s.bg(pal.red_soft).text_color(pal.red))
                         .child(
                             theme::icon(AppIcon::WindowClose)
-                                .size(px(13.0))
+                                .size(px(12.5))
                                 .text_color(pal.text_secondary),
                         ),
                 );
@@ -2067,13 +2113,14 @@ impl HyperDropApp {
                 .child(
                     div()
                         .id("chrome-lin-min")
-                        .h_full()
-                        .w(px(34.0))
+                        .h(px(28.0))
+                        .w(px(28.0))
+                        .rounded_full()
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .hover(move |s| s.bg(pal.card_hover))
+                        .hover(move |s| s.bg(pal.subtle_btn_hover))
                         .on_click(|_, window, _| window.minimize_window())
                         .child(
                             theme::icon(AppIcon::Minus)
@@ -2084,13 +2131,14 @@ impl HyperDropApp {
                 .child(
                     div()
                         .id("chrome-lin-close")
-                        .h_full()
-                        .w(px(34.0))
+                        .h(px(28.0))
+                        .w(px(28.0))
+                        .rounded_full()
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .hover(move |s| s.bg(pal.red))
+                        .hover(move |s| s.bg(pal.red_soft).text_color(pal.red))
                         .on_click(|_, window, _| window.remove_window())
                         .child(
                             theme::icon(AppIcon::X)
@@ -2100,215 +2148,740 @@ impl HyperDropApp {
                 );
         }
 
-        bar.child(left).child(drag_spacer).child(right)
+        right
     }
 
+    /// Compact titlebar strictly for the standalone `--send-ui` window.
+    fn render_send_chrome_bar(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .w_full()
+            .h(px(44.0))
+            .flex_shrink_0()
+            .bg(pal.list_canvas)
+            .border_b_1()
+            .border_color(pal.divider)
+            .items_center()
+            .px(px(12.0))
+            .gap(px(8.0))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .h(px(22.0))
+                            .w(px(22.0))
+                            .rounded(px(6.0))
+                            .bg(pal.accent)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                theme::icon(AppIcon::Zap)
+                                    .size(px(13.0))
+                                    .text_color(pal.accent_fg),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_semibold()
+                            .text_color(pal.text_primary)
+                            .child(SEND_WINDOW_TITLE),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(self.render_window_controls(pal, cx))
+    }
+
+    /// Full-height seamless left sidebar modeled directly on oplus-connect-gui's WindowFrame:
+    /// pure white (light) / dark slate (dark), top brand drag header, 4 clean core workspace
+    /// tabs with neutral selection pills, and a single Settings entry anchored at the bottom.
     fn render_sidebar(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let expanded = self.sidebar_expanded;
-        let rail_w = if expanded {
-            theme::SIDEBAR_WIDTH_EXPANDED_PX
-        } else {
-            theme::SIDEBAR_WIDTH_COMPACT_PX
-        };
         let online_count = self.connected_peers.len();
+        let staged_count = self.send_queue.len();
+        let settings_active = self.page.is_settings_page();
+        let settings_dot = if self.has_pending_update() {
+            Some(if self.update.staged_ready {
+                pal.green
+            } else {
+                pal.accent
+            })
+        } else if self.account.is_none() {
+            Some(pal.amber)
+        } else {
+            None
+        };
+        let status_dot_color = if self.account.is_none() {
+            pal.amber
+        } else if online_count > 0 {
+            pal.green
+        } else {
+            pal.text_muted
+        };
 
         let nav_item = |page: NavPage,
                         icon_name: AppIcon,
                         label: &'static str,
                         badge_count: Option<usize>,
                         cx: &mut Context<Self>| {
-            let active = self.page == page;
-            let mut item = h_flex()
+            let selected = self.page == page;
+            let text_col = if selected {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            };
+            let icon_col = if selected {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            };
+
+            h_flex()
                 .id(SharedString::from(format!("nav-{}", page.slug())))
-                .relative()
                 .w_full()
                 .h(px(theme::SIDEBAR_ITEM_HEIGHT_PX))
-                .px(px(if expanded { 10.0 } else { 0.0 }))
+                .px(px(theme::SIDEBAR_PADDING_X_PX))
                 .rounded(px(theme::RADIUS_CARD_SM))
+                .bg(if selected {
+                    pal.selection_overlay
+                } else {
+                    gpui_kit::transparent_black()
+                })
                 .items_center()
-                .justify_center()
-                .when(expanded, |el| el.justify_start().gap(px(10.0)))
+                .justify_between()
                 .cursor_pointer()
+                .when(!selected, |el| el.hover(move |s| s.bg(pal.subtle_btn_bg)))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.navigate_to(page, window, cx);
-                }));
-
-            if active {
-                item = item.bg(pal.accent_soft);
-            } else {
-                item = item.hover(move |s| s.bg(pal.subtle_btn_bg));
-            }
-
-            item = item.child(
-                theme::icon(icon_name)
-                    .size(px(16.0))
-                    .text_color(if active { pal.accent } else { pal.text_secondary }),
-            );
-
-            if expanded {
-                item = item.child(
-                    div()
+                }))
+                .child(
+                    h_flex()
                         .flex_1()
                         .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(theme::FONT_BODY))
-                        .when(active, |el| el.font_semibold())
-                        .text_color(if active {
-                            pal.accent
-                        } else {
-                            pal.text_primary
-                        })
-                        .child(label),
-                );
-                if let Some(count) = badge_count {
-                    item = item.child(
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .size(px(20.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    theme::icon(icon_name)
+                                        .size(px(17.0))
+                                        .text_color(icon_col),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(theme::FONT_BODY))
+                                .when(selected, |el| el.font_semibold())
+                                .text_color(text_col)
+                                .child(label),
+                        ),
+                )
+                .when_some(badge_count, |el, count| {
+                    el.child(
                         div()
                             .flex_shrink_0()
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded_full()
-                            .bg(if active { pal.accent } else { pal.green_soft })
-                            .text_size(px(10.5))
-                            .font_semibold()
-                            .text_color(if active {
-                                pal.accent_fg
+                            .pr(px(2.0))
+                            .text_size(px(11.5))
+                            .font_medium()
+                            .text_color(if selected {
+                                pal.text_primary
                             } else {
-                                pal.green_text
+                                pal.text_muted
                             })
-                            .child(count.to_string()),
-                    );
-                }
-            } else if badge_count.is_some() {
-                item = item.child(
-                    div()
-                        .absolute()
-                        .right(px(8.0))
-                        .top(px(7.0))
-                        .h(px(6.5))
-                        .w(px(6.5))
-                        .rounded_full()
-                        .bg(pal.green),
-                );
-            }
-
-            if page == NavPage::About && self.has_pending_update() {
-                item = item.child(
-                    div()
-                        .absolute()
-                        .right(px(if expanded { 10.0 } else { 7.0 }))
-                        .top(px(if expanded { 14.0 } else { 7.0 }))
-                        .h(px(7.0))
-                        .w(px(7.0))
-                        .rounded_full()
-                        .bg(if self.update.staged_ready {
-                            pal.green
-                        } else {
-                            pal.accent
-                        }),
-                );
-            }
-
-            item
+                            .child(if count > 99 {
+                                "99+".to_string()
+                            } else {
+                                count.to_string()
+                            }),
+                    )
+                })
         };
 
         v_flex()
-            .w(px(rail_w))
+            .w(px(theme::SIDEBAR_WIDTH_PX))
             .h_full()
             .flex_shrink_0()
             .bg(pal.sidebar_bg)
             .border_r_1()
             .border_color(pal.divider)
-            .px(px(if expanded { 10.0 } else { 8.0 }))
-            .py(px(10.0))
-            .gap(px(4.0))
-            .child(nav_item(
-                NavPage::Home,
-                AppIcon::House,
-                "设备与互传",
-                (online_count > 0).then_some(online_count),
-                cx,
-            ))
-            .child(nav_item(NavPage::Plugins, AppIcon::Blocks, "扩展插件", None, cx))
-            .child(nav_item(NavPage::History, AppIcon::Clock, "传输历史", None, cx))
+            .pb(px(theme::SIDEBAR_PADDING_X_PX))
+            .justify_between()
+            .child(
+                v_flex()
+                    .w_full()
+                    .child(
+                        // Top brand header integrated into the sidebar drag strip
+                        h_flex()
+                            .id("sidebar-brand-header")
+                            .w_full()
+                            .h(px(theme::PAGE_HEADER_HEIGHT_PX))
+                            .flex_shrink_0()
+                            .pl(px(18.0))
+                            .pr(px(14.0))
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .window_control_area(WindowControlArea::Drag)
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(9.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .size(px(22.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(6.5))
+                                            .bg(pal.accent)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                theme::icon(AppIcon::Zap)
+                                                    .size(px(13.0))
+                                                    .text_color(pal.accent_fg),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(14.5))
+                                            .font_semibold()
+                                            .text_color(pal.text_primary)
+                                            .child(MAIN_WINDOW_TITLE),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .size(px(7.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(status_dot_color),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .px(px(theme::SIDEBAR_PADDING_X_PX))
+                            .gap(px(4.0))
+                            .child(nav_item(
+                                NavPage::Home,
+                                AppIcon::Monitor,
+                                "设备",
+                                (online_count > 0).then_some(online_count),
+                                cx,
+                            ))
+                            .child(nav_item(
+                                NavPage::TransferHub,
+                                AppIcon::ArrowLeftRight,
+                                "文件互传",
+                                (staged_count > 0).then_some(staged_count),
+                                cx,
+                            ))
+                            .child(nav_item(
+                                NavPage::Plugins,
+                                AppIcon::Blocks,
+                                "扩展插件",
+                                None,
+                                cx,
+                            ))
+                            .child(nav_item(
+                                NavPage::History,
+                                AppIcon::Clock,
+                                "传输历史",
+                                None,
+                                cx,
+                            )),
+                    ),
+            )
             .child(
                 div()
                     .w_full()
-                    .h(px(1.0))
-                    .my(px(6.0))
-                    .bg(pal.divider),
+                    .px(px(theme::SIDEBAR_PADDING_X_PX))
+                    .child(
+                        h_flex()
+                            .id("sidebar-settings-footer")
+                            .w_full()
+                            .h(px(theme::SIDEBAR_ITEM_HEIGHT_PX))
+                            .px(px(theme::SIDEBAR_PADDING_X_PX))
+                            .rounded(px(theme::RADIUS_CARD_SM))
+                            .bg(if settings_active {
+                                pal.selection_overlay
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .when(!settings_active, |el| {
+                                el.hover(move |s| s.bg(pal.subtle_btn_bg))
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let target = if this.account.is_none()
+                                    && !this.page.is_settings_page()
+                                {
+                                    NavPage::Account
+                                } else {
+                                    this.last_settings_page
+                                };
+                                this.navigate_to(target, window, cx);
+                            }))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .size(px(20.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                theme::icon(AppIcon::Settings)
+                                                    .size(px(17.0))
+                                                    .text_color(if settings_active {
+                                                        pal.text_primary
+                                                    } else {
+                                                        pal.text_secondary
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(theme::FONT_BODY))
+                                            .when(settings_active, |el| el.font_semibold())
+                                            .text_color(if settings_active {
+                                                pal.text_primary
+                                            } else {
+                                                pal.text_secondary
+                                            })
+                                            .child("设置"),
+                                    ),
+                            )
+                            .when_some(settings_dot, |el, dot| {
+                                el.child(
+                                    div()
+                                        .size(px(7.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(dot),
+                                )
+                            }),
+                    ),
             )
-            .when(expanded, |el| {
-                el.child(
-                    div()
-                        .px(px(10.0))
-                        .pb(px(2.0))
-                        .text_size(px(10.5))
-                        .font_semibold()
-                        .text_color(pal.text_muted)
-                        .child("系统设置"),
-                )
-            })
-            .child(nav_item(NavPage::General, AppIcon::Settings, "常规设置", None, cx))
-            .child(nav_item(
-                NavPage::Transfer,
-                AppIcon::SlidersHorizontal,
-                "传输与剪贴板",
-                None,
-                cx,
-            ))
-            .child(nav_item(NavPage::Account, AppIcon::User, "小米账号", None, cx))
-            .child(nav_item(
-                NavPage::Diagnostics,
-                AppIcon::Activity,
-                "诊断与日志",
-                None,
-                cx,
-            ))
-            .child(div().flex_1())
-            .child(
-                div()
-                    .w_full()
-                    .h(px(1.0))
-                    .mb(px(4.0))
-                    .bg(pal.divider),
-            )
-            .child(nav_item(NavPage::About, AppIcon::Info, "关于", None, cx))
     }
+
+    /// Unified 52px page header (oplus-connect `PageLayout::bar`) carrying the bold page title,
+    /// drag area, contextual page action pills, and native window controls.
+    fn render_main_header(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let header_tools: gpui_kit::AnyElement = match self.page {
+            NavPage::Home => {
+                let cur = self.device_view;
+                let seg = |id: &'static str, label: &'static str, mode: DeviceViewMode, cx: &mut Context<Self>| {
+                    let selected = cur == mode;
+                    div()
+                        .id(id)
+                        .h(px(26.0))
+                        .px(px(11.0))
+                        .rounded_full()
+                        .bg(if selected {
+                            pal.segmented_active_bg
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .when(selected && !pal.is_dark, |el| {
+                            el.shadow(vec![gpui_kit::BoxShadow {
+                                color: pal.shadow_sm,
+                                blur_radius: px(3.0),
+                                spread_radius: px(0.0),
+                                offset: point(px(0.0), px(1.0)),
+                                inset: false,
+                            }])
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_size(px(12.0))
+                        .when(selected, |el| el.font_semibold())
+                        .text_color(if selected {
+                            pal.text_primary
+                        } else {
+                            pal.text_secondary
+                        })
+                        .when(!selected, |el| el.hover(move |s| s.text_color(pal.text_primary)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_device_view(mode, cx);
+                        }))
+                        .child(label)
+                };
+
+                h_flex()
+                    .h(px(32.0))
+                    .p(px(3.0))
+                    .rounded_full()
+                    .bg(pal.list_control)
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(seg("hdr-view-hub", "中心", DeviceViewMode::Hub, cx))
+                    .child(seg("hdr-view-list", "列表", DeviceViewMode::List, cx))
+                    .child(seg("hdr-view-radar", "雷达", DeviceViewMode::Radar, cx))
+                    .into_any_element()
+            }
+            NavPage::TransferHub => {
+                let recv_dir = self.config.receive_dir.clone();
+                h_flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(header_icon_btn(
+                        "hdr-ft-clip-img",
+                        AppIcon::ImageUp,
+                        pal,
+                        cx.listener(|this, _, window, cx| {
+                            this.open_clipboard_image_review(window, cx);
+                        }),
+                    ))
+                    .child(header_pill_btn(
+                        "hdr-ft-send-files",
+                        AppIcon::FileUp,
+                        "发文件",
+                        pal,
+                        cx.listener(|this, _, window, cx| {
+                            this.pick_files_async(window, cx, None);
+                        }),
+                    ))
+                    .child(header_pill_btn(
+                        "hdr-ft-send-folder",
+                        AppIcon::FolderUp,
+                        "发文件夹",
+                        pal,
+                        cx.listener(|this, _, window, cx| {
+                            this.pick_folders_async(window, cx, None);
+                        }),
+                    ))
+                    .child(header_pill_btn(
+                        "hdr-ft-open-dir",
+                        AppIcon::FolderOpen,
+                        "接收目录",
+                        pal,
+                        move |_, _, cx| {
+                            let _ = std::fs::create_dir_all(&recv_dir);
+                            cx.open_with_system(&recv_dir);
+                        },
+                    ))
+                    .into_any_element()
+            }
+            NavPage::Plugins => {
+                let refreshing = self.plugins.refreshing;
+                h_flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(header_pill_btn(
+                        "hdr-plug-import",
+                        AppIcon::FolderOpen,
+                        "导入本地包",
+                        pal,
+                        cx.listener(|this, _, window, cx| {
+                            this.pick_plugin_zip_async(
+                                hyperdrop_plugin_ipc::MIRROR_PLUGIN_ID.to_string(),
+                                window,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(header_pill_btn(
+                        "hdr-plug-refresh",
+                        AppIcon::RefreshCw,
+                        if refreshing { "刷新中…" } else { "刷新目录" },
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.refresh_plugins(cx);
+                        }),
+                    ))
+                    .into_any_element()
+            }
+            NavPage::History => {
+                let recv_dir = self.config.receive_dir.clone();
+                let has_history = !self.history.is_empty();
+                h_flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(header_pill_btn(
+                        "hdr-hist-open-dir",
+                        AppIcon::FolderOpen,
+                        "接收目录",
+                        pal,
+                        move |_, _, cx| {
+                            let _ = std::fs::create_dir_all(&recv_dir);
+                            cx.open_with_system(&recv_dir);
+                        },
+                    ))
+                    .when(has_history, |el| {
+                        el.child(header_pill_btn(
+                            "hdr-hist-clear",
+                            AppIcon::Trash,
+                            "清空",
+                            pal,
+                            cx.listener(|this, _, _, cx| {
+                                this.clear_history(cx);
+                            }),
+                        ))
+                    })
+                    .into_any_element()
+            }
+            _ => {
+                // Consolidated Settings segmented navigation bar
+                let cur = self.page;
+                let has_update = self.has_pending_update();
+                let staged = self.update.staged_ready;
+                let tab_btn = |id: &'static str, label: &'static str, target: NavPage, dot: Option<gpui_kit::Hsla>, cx: &mut Context<Self>| {
+                    let selected = cur == target;
+                    h_flex()
+                        .id(id)
+                        .h(px(26.0))
+                        .px(px(10.0))
+                        .rounded_full()
+                        .gap(px(5.0))
+                        .bg(if selected {
+                            pal.segmented_active_bg
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .when(selected && !pal.is_dark, |el| {
+                            el.shadow(vec![gpui_kit::BoxShadow {
+                                color: pal.shadow_sm,
+                                blur_radius: px(3.0),
+                                spread_radius: px(0.0),
+                                offset: point(px(0.0), px(1.0)),
+                                inset: false,
+                            }])
+                        })
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_size(px(12.0))
+                        .when(selected, |el| el.font_semibold())
+                        .text_color(if selected {
+                            pal.text_primary
+                        } else {
+                            pal.text_secondary
+                        })
+                        .when(!selected, |el| el.hover(move |s| s.text_color(pal.text_primary)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.navigate_to(target, window, cx);
+                        }))
+                        .child(label)
+                        .when_some(dot, |el, color| {
+                            el.child(div().size(px(6.0)).rounded_full().bg(color))
+                        })
+                };
+
+                h_flex()
+                    .h(px(32.0))
+                    .p(px(3.0))
+                    .rounded_full()
+                    .bg(pal.list_control)
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(tab_btn("set-tab-general", "常规", NavPage::General, None, cx))
+                    .child(tab_btn("set-tab-transfer", "传输", NavPage::Transfer, None, cx))
+                    .child(tab_btn(
+                        "set-tab-account",
+                        "账号",
+                        NavPage::Account,
+                        self.account.is_none().then_some(pal.amber),
+                        cx,
+                    ))
+                    .child(tab_btn("set-tab-diag", "诊断", NavPage::Diagnostics, None, cx))
+                    .child(tab_btn(
+                        "set-tab-about",
+                        "关于",
+                        NavPage::About,
+                        has_update.then_some(if staged { pal.green } else { pal.accent }),
+                        cx,
+                    ))
+                    .into_any_element()
+            }
+        };
+
+        h_flex()
+            .w_full()
+            .h(px(theme::PAGE_HEADER_HEIGHT_PX))
+            .flex_shrink_0()
+            .pl(px(24.0))
+            .pr(px(12.0))
+            .items_center()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(theme::FONT_PAGE_TITLE))
+                    .font_semibold()
+                    .text_color(pal.text_primary)
+                    .child(self.page.header_title()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(header_tools)
+            .child(
+                div()
+                    .h(px(16.0))
+                    .w(px(1.0))
+                    .mx(px(2.0))
+                    .bg(pal.divider),
+            )
+            .child(self.render_window_controls(pal, cx))
+    }
+
+    /// Bottom-right floating circular refresh FAB modeled on oplus-connect-gui's DeviceDetailView.
+    fn render_scan_fab(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("devices-scan-fab")
+            .absolute()
+            .right(px(22.0))
+            .bottom(px(20.0))
+            .size(px(40.0))
+            .rounded_full()
+            .bg(pal.elevated_bg)
+            .border_1()
+            .border_color(pal.border)
+            .shadow(pal.floating_shadows())
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(pal.card_hover).border_color(pal.accent_border))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.send_cmd(DaemonCommand::RefreshDevices);
+                this.inline_notice = Some("已触发局域网设备重新扫描".into());
+                cx.notify();
+            }))
+            .child(
+                theme::icon(AppIcon::RefreshCw)
+                    .size(px(16.5))
+                    .text_color(pal.text_secondary),
+            )
+    }
+}
+
+fn header_pill_btn(
+    id: &'static str,
+    icon_name: AppIcon,
+    label: &'static str,
+    pal: Palette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    h_flex()
+        .id(id)
+        .h(px(30.0))
+        .px(px(11.0))
+        .rounded_full()
+        .bg(pal.subtle_btn_bg)
+        .items_center()
+        .gap(px(5.0))
+        .cursor_pointer()
+        .whitespace_nowrap()
+        .text_size(px(12.0))
+        .font_medium()
+        .text_color(pal.text_primary)
+        .hover(move |s| s.bg(pal.subtle_btn_hover))
+        .on_click(on_click)
+        .child(
+            theme::icon(icon_name)
+                .size(px(13.5))
+                .text_color(pal.text_secondary),
+        )
+        .child(label)
+}
+
+fn header_icon_btn(
+    id: &'static str,
+    icon_name: AppIcon,
+    pal: Palette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .size(px(30.0))
+        .rounded_full()
+        .bg(pal.subtle_btn_bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(pal.subtle_btn_hover))
+        .on_click(on_click)
+        .child(
+            theme::icon(icon_name)
+                .size(px(14.5))
+                .text_color(pal.text_secondary),
+        )
 }
 
 impl Render for HyperDropApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = self.palette(window);
 
-        let body = if self.is_send_window {
-            send::render_send_window_body(self, pal, cx).into_any_element()
-        } else {
-            let content = match self.page {
-                NavPage::Home => home::render_home_page(self, pal, cx).into_any_element(),
-                NavPage::Plugins => plugins::render_plugins_page(self, pal, cx).into_any_element(),
-                _ => settings::render_settings_page(self, pal, cx),
-            };
-            h_flex()
-                .flex_1()
-                .min_h_0()
-                .w_full()
+        if self.is_send_window {
+            return v_flex()
+                .id("hyperdrop-send-root")
+                .relative()
+                .size_full()
                 .overflow_hidden()
-                .child(self.render_sidebar(pal, cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .h_full()
-                        .overflow_y_scrollbar()
-                        .child(content),
-                )
-                .into_any_element()
+                .bg(pal.list_canvas)
+                .text_color(pal.text_primary)
+                .font_family(theme::preferred_ui_font())
+                .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                    this.handle_general_file_drop(paths.paths(), window, cx);
+                }))
+                .on_key_down(cx.listener(Self::handle_app_key_down))
+                .child(self.render_send_chrome_bar(pal, cx))
+                .child(send::render_send_window_body(self, pal, cx))
+                .into_any_element();
+        }
+
+        let show_ambient_glow = self.page == NavPage::Home
+            && self.device_view == DeviceViewMode::Hub
+            && !self.devices.is_empty();
+        let right_bg = if self.page == NavPage::Home && self.device_view == DeviceViewMode::Hub {
+            pal.canvas_bg
+        } else {
+            pal.list_canvas
         };
 
-        v_flex()
+        let content: gpui_kit::AnyElement = match self.page {
+            NavPage::Home => home::render_devices_hub_page(self, pal, cx).into_any_element(),
+            NavPage::TransferHub => home::render_file_transfer_page(self, pal, cx).into_any_element(),
+            NavPage::Plugins => plugins::render_plugins_page(self, pal, cx).into_any_element(),
+            _ => settings::render_settings_page(self, pal, cx),
+        };
+
+        h_flex()
             .id("hyperdrop-root")
             .relative()
             .size_full()
@@ -2319,12 +2892,46 @@ impl Render for HyperDropApp {
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.handle_general_file_drop(paths.paths(), window, cx);
             }))
-            .on_key_down(cx.listener(recipient_modal::handle_modal_key_down))
-            .child(self.render_chrome_bar(pal, cx))
-            .child(body)
-            .when_some(recipient_modal::render_recipient_modal(self, pal, cx), |root, modal| {
-                root.child(modal)
-            })
+            .on_key_down(cx.listener(Self::handle_app_key_down))
+            .child(self.render_sidebar(pal, cx))
+            .child(
+                v_flex()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .bg(right_bg)
+                    .when(show_ambient_glow, |pane| {
+                        pane.child(
+                            img(theme::AMBIENT_GLOW_ASSET_PATH)
+                                .absolute()
+                                .inset_0()
+                                .size_full()
+                                .object_fit(ObjectFit::Fill)
+                                .when(pal.is_dark, |sky| sky.opacity(0.42)),
+                        )
+                    })
+                    .child(self.render_main_header(pal, cx))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scrollbar()
+                            .child(content),
+                    )
+                    .when(self.page == NavPage::Home, |pane| {
+                        pane.child(self.render_scan_fab(pal, cx))
+                    }),
+            )
+            .when_some(
+                recipient_modal::render_recipient_modal(self, pal, cx),
+                |root, modal| root.child(modal),
+            )
+            .into_any_element()
     }
 }
 
@@ -2335,15 +2942,14 @@ pub fn run_gui(
     instance_guard: Option<InstanceGuard>,
 ) -> Result<()> {
     let _hold_guard = instance_guard;
+    let is_send = matches!(kind, WindowKind::Send { .. });
     let (win_w, win_h, title, saved_pos) = match &kind {
-        WindowKind::Main(page) => {
-            let (w, h) = if page.is_settings_section() {
-                (MAIN_EXPANDED_W, MAIN_EXPANDED_H)
-            } else {
-                (MAIN_COMPACT_W, MAIN_COMPACT_H)
-            };
-            (w, h, MAIN_WINDOW_TITLE, config.settings_window_pos)
-        }
+        WindowKind::Main(_) => (
+            MAIN_DEFAULT_W,
+            MAIN_DEFAULT_H,
+            MAIN_WINDOW_TITLE,
+            config.settings_window_pos,
+        ),
         WindowKind::Send { mode, .. } => {
             let h = match mode {
                 SendUiMode::ContextMenu => SEND_H_CONTEXT,
@@ -2374,6 +2980,12 @@ pub fn run_gui(
                 None => WindowBounds::centered(None, win_size, cx),
             };
 
+            let min_size = if is_send {
+                size(px(410.0), px(480.0))
+            } else {
+                size(px(680.0), px(500.0))
+            };
+
             let options = WindowOptions {
                 window_bounds: Some(window_bounds),
                 titlebar: Some(TitlebarOptions {
@@ -2381,7 +2993,7 @@ pub fn run_gui(
                     appears_transparent: true,
                     traffic_light_position: Some(point(px(14.0), px(14.0))),
                 }),
-                window_min_size: Some(size(px(410.0), px(480.0))),
+                window_min_size: Some(min_size),
                 is_resizable: true,
                 is_minimizable: true,
                 focus: true,

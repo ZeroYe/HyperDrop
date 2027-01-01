@@ -1,10 +1,10 @@
 //! NekoDrop-inspired Fluent theme palette, user-selectable accent colors,
 //! CJK system font resolution, and selectively bundled Lucide SVG icons.
 use gpui_kit::{
-    App, AssetSource, Hsla, Result, SharedString, Window, WindowAppearance,
+    App, AssetSource, BoxShadow, Hsla, Result, SharedString, Window, WindowAppearance,
     assets::{Assets as BaseAssets, IconName as LucideIcon, icon_assets},
     component::{Colorize as _, Theme, ThemeMode},
-    px, rgb,
+    point, px, rgb, rgba,
 };
 use hyperdrop_core::config::{AccentColor, ThemePreference};
 use std::{
@@ -12,11 +12,37 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+pub const AMBIENT_GLOW_ASSET_PATH: &str = "assets/ambient_glow.svg";
+
+/// Soft radial sky-glow backdrop modeled on oplus-connect-gui's DeviceDetailView.
+/// Kept at 320x240 intrinsic size so GPUI rasterizes it smoothly on a dedicated texture.
+const AMBIENT_GLOW_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="240" viewBox="0 0 1200 900">
+  <defs>
+    <radialGradient id="sky-primary" cx="44%" cy="48%" r="65%">
+      <stop offset="0%" stop-color="#6ba3ff" stop-opacity="0.34"/>
+      <stop offset="60%" stop-color="#87bfff" stop-opacity="0.15"/>
+      <stop offset="100%" stop-color="#9ed5ff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="sky-secondary" cx="92%" cy="74%" r="58%">
+      <stop offset="0%" stop-color="#a297ff" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#bcadff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="sky-accent" cx="8%" cy="94%" r="60%">
+      <stop offset="0%" stop-color="#5adbf8" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#8de9ff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1200" height="900" fill="url(#sky-primary)"/>
+  <rect width="1200" height="900" fill="url(#sky-secondary)"/>
+  <rect width="1200" height="900" fill="url(#sky-accent)"/>
+</svg>"##;
+
 icon_assets!(
     ExtraIcons,
     [
         Activity,
         ArrowDownLeft,
+        ArrowLeftRight,
         ArrowUpRight,
         BatteryCharging,
         BatteryFull,
@@ -40,12 +66,17 @@ icon_assets!(
         ExternalLink,
         File,
         FileText,
+        FileUp,
         Folder,
         FolderOpen,
+        FolderUp,
         House,
         Image,
+        ImageUp,
         Info,
+        Keyboard,
         Laptop,
+        LayoutGrid,
         List,
         LogOut,
         Menu,
@@ -63,12 +94,15 @@ icon_assets!(
         ShieldCheck,
         SlidersHorizontal,
         Smartphone,
+        Sparkles,
         Sun,
         Tablet,
         Trash,
         TriangleAlert,
         Upload,
         User,
+        Volume2,
+        VolumeX,
         Wifi,
         WindowClose,
         WindowMinimize,
@@ -77,12 +111,16 @@ icon_assets!(
     ]
 );
 
-/// Combined AssetSource serving gpui-component defaults plus HyperDrop's Lucide icons.
+/// Combined AssetSource serving gpui-component defaults, HyperDrop's Lucide icons,
+/// and embedded ambient SVG backdrops.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == AMBIENT_GLOW_ASSET_PATH {
+            return Ok(Some(Cow::Borrowed(AMBIENT_GLOW_SVG)));
+        }
         if let Some(bytes) = ExtraIcons.load(path)? {
             return Ok(Some(bytes));
         }
@@ -91,6 +129,9 @@ impl AssetSource for AppAssets {
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut items = BaseAssets.list(path)?;
+        if path.is_empty() || path == "assets" {
+            items.push(SharedString::from(AMBIENT_GLOW_ASSET_PATH));
+        }
         for extra in ExtraIcons.list(path)? {
             if !items.contains(&extra) {
                 items.push(extra);
@@ -106,38 +147,39 @@ pub fn icon(name: AppIcon) -> gpui_kit::component::Icon {
     gpui_kit::component::Icon::empty().path(name.path())
 }
 
-// ── Shared layout & typography design tokens (inspired by oplus-connect-gui) ──
-pub const SIDEBAR_WIDTH_EXPANDED_PX: f32 = 178.0;
-pub const SIDEBAR_WIDTH_COMPACT_PX: f32 = 56.0;
+// ── Shared layout & typography design tokens (modeled on oplus-connect-gui) ──
+pub const SIDEBAR_WIDTH_PX: f32 = 174.0;
+pub const SIDEBAR_PADDING_X_PX: f32 = 10.0;
 pub const SIDEBAR_ITEM_HEIGHT_PX: f32 = 36.0;
+pub const PAGE_HEADER_HEIGHT_PX: f32 = 52.0;
 pub const FONT_XS: f32 = 11.0;
 pub const FONT_CAPTION: f32 = 12.0;
 pub const FONT_BODY: f32 = 13.0;
-#[allow(dead_code)]
 pub const FONT_TITLE: f32 = 15.0;
-#[allow(dead_code)]
-pub const RADIUS_CONTROL: f32 = 7.0;
+pub const FONT_PAGE_TITLE: f32 = 19.0;
 pub const RADIUS_CARD_SM: f32 = 10.0;
+pub const RADIUS_CARD_LG: f32 = 14.0;
 
 /// Native desktop surface & semantic token set combining HyperDrop's customizable accents/radius
-/// with oplus-connect-gui's crisp neutral canvas + floating card depth.
+/// with oplus-connect-gui's crisp white/slate sidebar, airy neutral canvas, and soft elevated cards.
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub is_dark: bool,
     pub radius: f32,
     pub canvas_bg: Hsla,
+    pub list_canvas: Hsla,
+    pub list_control: Hsla,
     pub sidebar_bg: Hsla,
     pub card_bg: Hsla,
+    pub elevated_bg: Hsla,
     pub card_hover: Hsla,
     pub card_subtle: Hsla,
     pub subtle_btn_bg: Hsla,
     pub subtle_btn_hover: Hsla,
+    pub selection_overlay: Hsla,
+    pub segmented_active_bg: Hsla,
     pub selection_bg: Hsla,
-    #[allow(dead_code)]
-    pub drop_tint: Hsla,
-    #[allow(dead_code)]
     pub drop_soft: Hsla,
-    #[allow(dead_code)]
     pub drop_border: Hsla,
     pub border: Hsla,
     pub divider: Hsla,
@@ -160,6 +202,9 @@ pub struct Palette {
     pub red: Hsla,
     pub red_soft: Hsla,
     pub red_border: Hsla,
+    pub shadow_sm: Hsla,
+    pub shadow_md: Hsla,
+    pub shadow_lg: Hsla,
 }
 
 impl Palette {
@@ -191,23 +236,27 @@ impl Palette {
             Self {
                 is_dark: true,
                 radius,
-                canvas_bg: rgb(0x131417).into(),
-                sidebar_bg: rgb(0x1A1B1F).into(),
-                card_bg: rgb(0x1F2127).into(),
-                card_hover: rgb(0x272A32).into(),
-                card_subtle: rgb(0x191B20).into(),
-                subtle_btn_bg: Hsla::from(rgb(0xFFFFFF)).opacity(0.07),
-                subtle_btn_hover: Hsla::from(rgb(0xFFFFFF)).opacity(0.12),
-                selection_bg: accent.opacity(0.13),
-                drop_tint: rgb(0xFF8A3D).into(),
-                drop_soft: Hsla::from(rgb(0xFF6900)).opacity(0.16),
+                canvas_bg: rgb(0x1B1B1E).into(),
+                list_canvas: rgb(0x1B1B1E).into(),
+                list_control: rgb(0x313136).into(),
+                sidebar_bg: rgb(0x232327).into(),
+                card_bg: rgb(0x28282B).into(),
+                elevated_bg: rgb(0x2C2C30).into(),
+                card_hover: rgb(0x323238).into(),
+                card_subtle: rgb(0x222226).into(),
+                subtle_btn_bg: rgba(0xFFFFFF12).into(),
+                subtle_btn_hover: rgba(0xFFFFFF1E).into(),
+                selection_overlay: rgba(0xFFFFFF1A).into(),
+                segmented_active_bg: rgba(0xFFFFFF1E).into(),
+                selection_bg: accent.opacity(0.14),
+                drop_soft: Hsla::from(rgb(0xFF6900)).opacity(0.14),
                 drop_border: Hsla::from(rgb(0xFF8A3D)).opacity(0.55),
-                border: Hsla::from(rgb(0xFFFFFF)).opacity(0.09),
-                divider: Hsla::from(rgb(0xFFFFFF)).opacity(0.07),
+                border: rgba(0xFFFFFF12).into(),
+                divider: rgba(0xFFFFFF0D).into(),
                 radar_ring: Hsla::from(rgb(0x94A3B8)).opacity(0.24),
                 text_primary: rgb(0xF6F6F7).into(),
-                text_secondary: rgb(0xA6A7B0).into(),
-                text_muted: rgb(0x767782).into(),
+                text_secondary: rgb(0xA4A4AC).into(),
+                text_muted: rgb(0x76767E).into(),
                 accent,
                 accent_hover,
                 accent_soft,
@@ -220,48 +269,126 @@ impl Palette {
                 amber: rgb(0xFFB340).into(),
                 amber_soft: Hsla::from(rgb(0xF59E0B)).opacity(0.18),
                 amber_border: Hsla::from(rgb(0xFCD34D)).opacity(0.32),
-                red: rgb(0xF87171).into(),
-                red_soft: Hsla::from(rgb(0xEF4444)).opacity(0.18),
+                red: rgb(0xF05252).into(),
+                red_soft: rgba(0xE01B2428).into(),
                 red_border: Hsla::from(rgb(0xFCA5A5)).opacity(0.36),
+                shadow_sm: rgba(0x0000001A).into(),
+                shadow_md: rgba(0x0000002E).into(),
+                shadow_lg: rgba(0x00000042).into(),
             }
         } else {
             Self {
                 is_dark: false,
                 radius,
-                canvas_bg: rgb(0xF4F5F7).into(),
+                canvas_bg: rgb(0xFAFAFA).into(),
+                list_canvas: rgb(0xF4F5F7).into(),
+                list_control: rgb(0xE9EAEE).into(),
                 sidebar_bg: rgb(0xFFFFFF).into(),
                 card_bg: rgb(0xFFFFFF).into(),
-                card_hover: rgb(0xF5F6F8).into(),
-                card_subtle: rgb(0xF2F3F5).into(),
-                subtle_btn_bg: Hsla::from(rgb(0x000000)).opacity(0.045),
-                subtle_btn_hover: Hsla::from(rgb(0x000000)).opacity(0.08),
-                selection_bg: accent.opacity(0.075),
-                drop_tint: rgb(0xEA580C).into(),
+                elevated_bg: rgb(0xFFFFFF).into(),
+                card_hover: rgb(0xF4F4F6).into(),
+                card_subtle: rgb(0xF3F4F6).into(),
+                subtle_btn_bg: rgba(0x00000008).into(),
+                subtle_btn_hover: rgba(0x00000012).into(),
+                selection_overlay: rgba(0x18181C14).into(),
+                segmented_active_bg: rgb(0xFFFFFF).into(),
+                selection_bg: accent.opacity(0.08),
                 drop_soft: rgb(0xFFF7ED).into(),
                 drop_border: rgb(0xFDBA74).into(),
-                border: rgb(0xE5E7EB).into(),
-                divider: rgb(0xECEEF2).into(),
+                border: rgb(0xE5E5E8).into(),
+                divider: rgb(0xECECEF).into(),
                 radar_ring: Hsla::from(rgb(0x94A3B8)).opacity(0.32),
-                text_primary: rgb(0x1D1E20).into(),
-                text_secondary: rgb(0x5E5E66).into(),
-                text_muted: rgb(0x8A8A94).into(),
+                text_primary: rgb(0x202022).into(),
+                text_secondary: rgb(0x5E5E64).into(),
+                text_muted: rgb(0x8A8A92).into(),
                 accent,
                 accent_hover,
                 accent_soft,
                 accent_border,
                 accent_fg,
-                green: rgb(0x1C8B54).into(),
+                green: rgb(0x1C7D4D).into(),
                 green_soft: rgb(0xE7F6EE).into(),
                 green_border: rgb(0xBCE4CE).into(),
                 green_text: rgb(0x166534).into(),
                 amber: rgb(0xD97706).into(),
                 amber_soft: rgb(0xFEF3C7).into(),
                 amber_border: rgb(0xFDE68A).into(),
-                red: rgb(0xDC2626).into(),
-                red_soft: rgb(0xFEF2F2).into(),
+                red: rgb(0xC82838).into(),
+                red_soft: rgb(0xF6E4E7).into(),
                 red_border: rgb(0xFECACA).into(),
+                shadow_sm: rgba(0x00000012).into(),
+                shadow_md: rgba(0x00000020).into(),
+                shadow_lg: rgba(0x0000002E).into(),
             }
         }
+    }
+
+    pub fn card_shadows(self) -> Vec<BoxShadow> {
+        vec![
+            BoxShadow {
+                color: self.shadow_sm,
+                blur_radius: px(4.0),
+                spread_radius: px(0.0),
+                offset: point(px(0.0), px(1.0)),
+                inset: false,
+            },
+            BoxShadow {
+                color: self.shadow_md.opacity(if self.is_dark { 0.7 } else { 0.5 }),
+                blur_radius: px(14.0),
+                spread_radius: px(-2.0),
+                offset: point(px(0.0), px(4.0)),
+                inset: false,
+            },
+        ]
+    }
+
+    pub fn floating_shadows(self) -> Vec<BoxShadow> {
+        vec![
+            BoxShadow {
+                color: self.shadow_sm,
+                blur_radius: px(6.0),
+                spread_radius: px(0.0),
+                offset: point(px(0.0), px(2.0)),
+                inset: false,
+            },
+            BoxShadow {
+                color: self.shadow_lg,
+                blur_radius: px(22.0),
+                spread_radius: px(-2.0),
+                offset: point(px(0.0), px(8.0)),
+                inset: false,
+            },
+        ]
+    }
+
+    pub fn hub_bubble_shadows(self, selected: bool, connected: bool) -> Vec<BoxShadow> {
+        let mut shadows = vec![
+            BoxShadow {
+                color: self.shadow_sm,
+                blur_radius: px(6.0),
+                spread_radius: px(0.0),
+                offset: point(px(0.0), px(2.0)),
+                inset: false,
+            },
+            BoxShadow {
+                color: self.shadow_md,
+                blur_radius: px(22.0),
+                spread_radius: px(-2.0),
+                offset: point(px(0.0), px(10.0)),
+                inset: false,
+            },
+        ];
+        if selected || connected {
+            shadows.push(BoxShadow {
+                color: (if selected { self.accent } else { self.green })
+                    .opacity(if selected { 0.24 } else { 0.14 }),
+                blur_radius: px(24.0),
+                spread_radius: px(0.0),
+                offset: point(px(0.0), px(0.0)),
+                inset: false,
+            });
+        }
+        shadows
     }
 }
 

@@ -49,6 +49,7 @@ pub enum DaemonCommand {
     UpdateConfig(AppConfig),
     UpdateWindowPos { is_send: bool, pos: [f32; 2] },
     ClearHistory,
+    DeleteHistoryEntry(String),
     CheckForUpdates,
     DownloadUpdate,
     InstallUpdate,
@@ -1769,6 +1770,17 @@ where
                                         let _ = snapshot_hist.save();
                                     });
                                     emit(DaemonEvent::Log("已清空传输历史记录。".into()));
+                                }
+                                DaemonCommand::DeleteHistoryEntry(id) => {
+                                    let (records, snapshot_hist) = {
+                                        let mut g = lock_unpoisoned(&history);
+                                        g.records.retain(|r| r.id != id);
+                                        (g.records.clone(), g.clone())
+                                    };
+                                    emit(DaemonEvent::HistoryUpdated(records));
+                                    tokio::task::spawn_blocking(move || {
+                                        let _ = snapshot_hist.save();
+                                    });
                                 }
                                 DaemonCommand::CheckForUpdates => {
                                     spawn_update_check(

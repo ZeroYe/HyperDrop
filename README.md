@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ZeroYe/HyperDrop/releases/latest"><strong>下载最新 Release (v1.2.1)</strong></a> ·
+  <a href="https://github.com/ZeroYe/HyperDrop/releases/latest"><strong>下载最新 Release (v1.2.2)</strong></a> ·
   <a href="#核心特性">核心特性</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#架构与性能">架构与性能</a> ·
@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 1.2.1" src="https://img.shields.io/badge/Version-v1.2.1-2563EB">
+  <img alt="Version 1.2.2" src="https://img.shields.io/badge/Version-v1.2.2-2563EB">
   <img alt="Platform Windows x64" src="https://img.shields.io/badge/Platform-Windows%20x64-0078D4">
   <img alt="UI GPUI" src="https://img.shields.io/badge/UI-GPUI%20%2B%20gpui--kit-0F766E">
   <img alt="Peak Speed 60+ MB/s" src="https://img.shields.io/badge/Speed-60%2B%20MB%2Fs-F59E0B">
@@ -31,16 +31,16 @@
 
 ## 核心特性
 
-- **GPUI + `gpui-kit` 纯 Rust 原生界面**：Direct3D 11 硬件加速，零 Electron / WebView 开销，支持浅色 / 深色 / 跟随系统主题、强调色与圆角自定义，自动优先渲染 `MiSans` / `Microsoft YaHei UI`。
-- **矢量雷达 / 悬浮设备卡片、多设备拖放与剪贴板图片预览**：
-  - 主页支持 **雷达 / 列表** 一键切换，列表展示悬浮设备状态卡片（选中态高亮、在线状态圆点、电量徽章与可点击查看失败原因的红色异常警告角标）；
-  - **多设备智能拖放**：直接拖到目标设备卡片或雷达节点即刻定向发送，拖到窗口其他区域且有 2 台及以上设备在线时弹出目标设备选择器（支持 `↑`/`↓`/`Enter`/`Esc`）；
+- **GPUI + `gpui-kit` 纯 Rust 原生界面（参考 `YuKongA/oplus-connect` 重构）**：Direct3D 11 硬件加速，通顶一体化白/深灰左侧导航栏（`设备` / `文件互传` / `扩展插件` / `传输历史` + 底部聚合 `设置`）、统一 52px 大标题页头与多层柔光投影悬浮卡片，支持浅色 / 深色 / 跟随系统主题、强调色与圆角自定义。
+- **设备中心 / 文件互传网格、多设备拖放与剪贴板图片预览**：
+  - **「设备」中心** 采用柔光天空背景 + 悬浮圆形设备节点 + 选中态悬浮快捷操作条（手机投屏 / 发送文件 / 发文件夹 / 剪贴板图 / 响铃寻机）与右下角悬浮刷新按钮，可一键切换 **中心 / 列表 / 雷达** 三种视图；
+  - **「文件互传」** 提供 2 列响应式悬浮设备接收卡片，拖入文件高亮橙色边框直发，拖到窗口其他区域且有 2 台及以上设备在线时弹出目标设备选择器（支持 `↑`/`↓`/`Enter`/`Esc`）；
   - **剪贴板图片发送前预览确认**：点击「发剪贴板图」或「粘贴」检测到剪贴板图片时弹出分页预览窗（单图大图 / 多图 2×2 网格、`←`/`→` 翻页、`Esc` 取消并自动清理临时文件）；
-  - 支持资源管理器右键菜单与「发送到」直唤独立紧凑发送窗口（`--send-ui`）；
-  - 传输等待对端确认或传输过程中，主窗口与独立发送窗口均提供 **「取消发送 / 取消接收」** 按钮，一键中止并保留待发文件队列。
+  - **传输历史键盘效率**：支持 `↑`/`↓` 选择、`Enter` 打开、`Ctrl+C` 复制路径与 `Delete`/`Backspace` 单条删除；
+  - 支持资源管理器右键菜单与「发送到」直唤独立紧凑发送窗口（`--send-ui`），传输过程中主窗口与发送窗口均支持一键 **「取消发送 / 取消接收」**。
 - **扩展插件管理中心 & 独立妙享桌面投屏插件（`hyperdrop-mirror`）**：
   - 内置 **「扩展插件」** 页面按需下载安装独立扩展模块（SHA-256 严格校验、免 API 限流直链、支持离线导入本地 ZIP），主程序保持轻量；
-  - 独立进程运行的 `hyperdrop-mirror` 插件通过本地挑战-响应认证 IPC 复用主程序会话，内置纯 Rust WFD RTSP/RTP + MPEG-2 TS 音视频解复用 + OpenH264 实时解码 + `symphonia` AAC-LC / WFD LPCM Windows WASAPI 实时音频播放，支持手机主屏镜像、最近应用独立小窗、横竖屏自动缩放窗口、静音切换、`F6` / `Esc` 画面与本地工具栏双焦点隔离，以及键鼠/横向滚轮反控，插件异常退出绝不影响主程序文件传输与剪贴板同步。
+  - 独立进程运行的 `hyperdrop-mirror` 插件采用 `oplus-connect` 风格深色圆角手机壳 + 顶部圆形图标控制组 + 底部居中矢量 Android 三键导航栏，内置纯 Rust WFD RTSP/RTP + MPEG-2 TS 音视频解复用 + OpenH264 实时解码 + `symphonia` AAC-LC / WFD LPCM Windows WASAPI 实时音频播放，支持手机主屏镜像、最近应用独立小窗、横竖屏自动缩放窗口、静音与音量调节、`F6` / `Esc` 画面与本地工具栏双焦点隔离，以及键鼠/横向滚轮反控。
 - **双向高速文件互传（实测 `60+ MB/s`）**：
   - 原生调用 Windows `wlanapi.dll` + ACM 事件回调快速接入小米手机 / 平板 5 GHz Wi-Fi Direct 热点（`DIRECT-...`），支持有线电脑 15 秒热点热复用（全程不断有线网）；
   - 8 通道并发 MiExpress TCP + `AES-128-GCM` 硬件加速 + 4 MiB 套接字缓冲。
@@ -48,14 +48,14 @@
   - 后台 `--daemon` 守护进程维护多设备并行 Lyra 会话池，手机与平板可同时在线、互不顶号；
   - 实时展示已连接小米设备的 **电量与充电状态**，并支持一键 **「响铃 / 停止响铃」** 远程查找手机；
   - 集中式剪贴板同步支持文本与图片双向同步及多端中继，配合高 DPI 原生悬浮窗预览；
-  - 系统托盘左键直达主页雷达、右键菜单控制开关，右键「退出 HyperDrop」可同步关闭所有前台窗口并清理后台会话。
+  - 系统托盘左键直达主页、右键菜单控制开关，右键「退出 HyperDrop」可同步关闭所有前台窗口并清理后台会话。
 - **开箱即用的网络与云端排障能力**：
   - **一键放行防火墙（自动提权）**：基于 Windows 原生 `INetFwPolicy2` COM 接口（零 PowerShell/CMD 脚本）一次性放行域 / 专用 / 公用网络（含 P2P 热点 `192.168.49.0/24`）入站 TCP/UDP，并自动清理冲突阻止规则；
   - **代理 / TUN 物理网卡直连**：通过 `IP_UNICAST_IF` 绕过 Clash / Mihomo / sing-box 等代理或虚拟网卡；
   - **云端设备管理**：持久化稳定设备 ID，在「小米账号」页可直接查看与一键清理重复的云端电脑记录；
   - **异步日志诊断**：毫秒级后台分析与隐私脱敏报告导出，支持切换「本次运行 / 全部日志」。
 - **应用内自动检查与无缝更新**：
-  - 在 **「常规设置」** 与 **「关于」** 页内置「更新」卡片，默认采用免 API 限流的 GitHub 重定向通道每 24 小时静默检查更新，并支持可选本地 GitHub Token（5000 次/小时）与 `SHA256SUMS.txt` 严格校验；
+  - 在 **「设置 → 常规 / 关于」** 内置「更新」卡片，默认采用免 API 限流的 GitHub 重定向通道每 24 小时静默检查更新，并支持可选本地 GitHub Token（5000 次/小时）与 `SHA256SUMS.txt` 严格校验；
   - 支持下次启动时无感替换或点击 **「立即重启更新」** 原地原子升级（含 `.old` 备份回滚与受保护目录 UAC 按需提权）。
 
 ---
@@ -64,11 +64,11 @@
 
 ### 1. 下载运行（Windows 10 / 11 x64）
 
-前往 [**GitHub Releases**](https://github.com/ZeroYe/HyperDrop/releases/latest) 下载 `HyperDrop-v1.2.1-win64.zip`（或单文件 `hyperdrop.exe`），解压到固定目录后双击运行 `hyperdrop.exe`：
+前往 [**GitHub Releases**](https://github.com/ZeroYe/HyperDrop/releases/latest) 下载 `HyperDrop-v1.2.2-win64.zip`（或单文件 `hyperdrop.exe`），解压到固定目录后双击运行 `hyperdrop.exe`：
 
-1. **放行防火墙（推荐首次点击一次）**：打开左侧 **「诊断与日志」** 或 **「传输与剪贴板」** → 点击 **「一键放行防火墙（自动提权）」** → 在系统 UAC 弹窗点击「是」。
-2. **扫码登录**：打开左侧 **「小米账号」** → 使用同一小米账号的手机或平板扫码登录。
-3. **开始互传 / 投屏**：手机 / 平板通过「小米互传」发送文件到电脑，或在电脑端拖拽 / 选文件发送到附近设备；如需手机投屏，打开左侧 **「扩展插件」** 按需安装「妙享桌面 · 手机投屏」插件即可。
+1. **放行防火墙（推荐首次点击一次）**：打开左下角 **「设置」→「诊断」** → 点击 **「一键放行防火墙（自动提权）」** → 在系统 UAC 弹窗点击「是」。
+2. **扫码登录**：打开左下角 **「设置」→「账号」**（或首页点击「扫码登录」）→ 使用同一小米账号的手机或平板扫码登录。
+3. **开始互传 / 投屏**：在 **「设备」** 中心或 **「文件互传」** 页直接拖拽 / 选文件发送到附近设备；如需手机投屏，打开左侧 **「扩展插件」** 按需安装「妙享桌面 · 手机投屏」插件即可。
 
 ### 2. 从源码构建（Windows x64）
 
@@ -84,7 +84,7 @@ cargo build --release --target x86_64-pc-windows-msvc
 可选使用打包脚本生成便携发布压缩包、独立插件包与校验文件：
 
 ```powershell
-pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Version 1.2.1
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Version 1.2.2
 ```
 
 ---

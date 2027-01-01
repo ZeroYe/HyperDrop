@@ -23,69 +23,20 @@ pub fn render_plugins_page(
     cx: &mut Context<HyperDropApp>,
 ) -> impl IntoElement {
     let snap = &app.plugins;
-    let refreshing = snap.refreshing;
     let plugins_dir_open = snap.plugins_dir.clone();
     let release_url = snap.release_url.clone();
 
     let mut page = v_flex()
         .w_full()
-        .p(px(20.0))
+        .px(px(24.0))
+        .pt(px(6.0))
+        .pb(px(24.0))
         .gap(px(14.0))
         .child(
-            h_flex()
-                .w_full()
-                .items_start()
-                .justify_between()
-                .gap(px(12.0))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(3.0))
-                        .child(
-                            div()
-                                .text_size(px(18.0))
-                                .font_bold()
-                                .text_color(pal.text_primary)
-                                .child("扩展插件"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(pal.text_muted)
-                                .child("按需安装独立功能模块，主程序保持轻量；插件以隔离进程运行并采用本地挑战-响应认证。"),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(action_btn(
-                            "plugins-import-local",
-                            AppIcon::FolderOpen,
-                            "导入本地包",
-                            false,
-                            pal,
-                            cx.listener(|this, _, window, cx| {
-                                this.pick_plugin_zip_async(
-                                    MIRROR_PLUGIN_ID.to_string(),
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        ))
-                        .child(action_btn(
-                            "plugins-refresh-catalog",
-                            AppIcon::RefreshCw,
-                            if refreshing { "刷新中…" } else { "刷新目录" },
-                            false,
-                            pal,
-                            cx.listener(|this, _, _, cx| {
-                                this.refresh_plugins(cx);
-                            }),
-                        )),
-                ),
+            div()
+                .text_size(px(12.5))
+                .text_color(pal.text_secondary)
+                .child("按需安装独立隔离功能模块，主程序保持轻量；插件以独立进程运行并采用本地挑战-响应认证。"),
         );
 
     if let Some((ok, ref msg)) = snap.notice {
@@ -270,14 +221,15 @@ fn render_plugin_card(
 
     let mut card = v_flex()
         .w_full()
-        .rounded(px(pal.radius))
-        .bg(pal.card_bg)
+        .rounded(px(theme::RADIUS_CARD_LG))
+        .bg(pal.elevated_bg)
         .border_1()
         .border_color(if item.is_ready() {
             pal.accent_border
         } else {
             pal.border
         })
+        .shadow(pal.card_shadows())
         .overflow_hidden()
         .child(
             v_flex()

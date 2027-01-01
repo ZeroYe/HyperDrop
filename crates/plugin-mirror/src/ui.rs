@@ -8,20 +8,82 @@ use crate::{
 };
 use anyhow::Result;
 use gpui_kit::{
-    App, AppContext as _, Bounds, Context, FocusHandle, Focusable, Hsla, InteractiveElement as _,
-    IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, ParentElement as _, Pixels, Render, RenderImage, ScrollDelta,
-    ScrollEvent, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    Task, TaskExt as _, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions,
-    component::{StyledExt as _, h_flex, v_flex},
-    div, img, point, prelude::FluentBuilder as _, px, rgb, size,
+    App, AppContext as _, AssetSource, Bounds, Context, FocusHandle, Focusable, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, Pixels, Render, RenderImage,
+    Result as GpuiResult, ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Task, TaskExt as _, TitlebarOptions, Window, WindowBounds,
+    WindowControlArea, WindowOptions,
+    assets::{Assets as BaseAssets, IconName as LucideIcon, icon_assets},
+    component::{Icon, StyledExt as _, h_flex, v_flex},
+    div, img, point, prelude::FluentBuilder as _, px, rgb, rgba, size,
 };
 use hyperdrop_plugin_ipc::{MirrorScreenInfo, PluginDeviceInfo, PluginPhoneApp};
-use std::{net::Ipv4Addr, sync::Arc};
+use std::{borrow::Cow, net::Ipv4Addr, sync::Arc};
+
+const NAV_BACK_PATH: &str = "mirror-nav/back.svg";
+const NAV_HOME_PATH: &str = "mirror-nav/home.svg";
+const NAV_RECENT_PATH: &str = "mirror-nav/recent.svg";
+
+const NAV_BACK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="16 16 16 16"><path fill="currentColor" fill-rule="evenodd" d="M28.798,31.403C29.131,30.962 29.044,30.335 28.603,30.002L21.715,24.798C21.185,24.398 21.185,23.602 21.715,23.202L28.603,17.998C29.044,17.665 29.131,17.038 28.798,16.597C28.465,16.156 27.838,16.069 27.397,16.402L20.509,21.606C18.92,22.806 18.92,25.193 20.509,26.393L27.397,31.598C27.838,31.931 28.465,31.843 28.798,31.403Z"/></svg>"#;
+const NAV_HOME_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="16 16 16 16"><path fill="currentColor" fill-rule="evenodd" d="M17.117,17.228C16,18.389 16,20.226 16,23.9C16,27.574 16,29.411 17.117,30.572C17.153,30.61 17.19,30.647 17.228,30.683C18.389,31.8 20.226,31.8 23.9,31.8C27.574,31.8 29.411,31.8 30.572,30.683C30.61,30.647 30.647,30.61 30.683,30.572C31.8,29.411 31.8,27.574 31.8,23.9C31.8,20.226 31.8,18.389 30.683,17.228C30.647,17.19 30.61,17.153 30.572,17.117C29.411,16 27.574,16 23.9,16C20.226,16 18.389,16 17.228,17.117C17.19,17.153 17.153,17.19 17.117,17.228ZM18.586,18.586C18,19.172 18,20.114 18,22V25.8C18,27.686 18,28.628 18.586,29.214C19.172,29.8 20.114,29.8 22,29.8H25.8C27.686,29.8 28.628,29.8 29.214,29.214C29.8,28.628 29.8,27.686 29.8,25.8V22C29.8,20.114 29.8,19.172 29.214,18.586C28.628,18 27.686,18 25.8,18H22C20.114,18 19.172,18 18.586,18.586Z"/></svg>"#;
+const NAV_RECENT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="16 16 16 16"><path fill="currentColor" fill-rule="evenodd" d="M16.5,18C16.5,17.448 16.948,17 17.5,17H30.5C31.052,17 31.5,17.448 31.5,18C31.5,18.552 31.052,19 30.5,19H17.5C16.948,19 16.5,18.552 16.5,18ZM16.5,24C16.5,23.448 16.948,23 17.5,23H30.5C31.052,23 31.5,23.448 31.5,24C31.5,24.552 31.052,25 30.5,25H17.5C16.948,25 16.5,24.552 16.5,24ZM17.5,29C16.948,29 16.5,29.448 16.5,30C16.5,30.552 16.948,31 17.5,31H30.5C31.052,31 31.5,30.552 31.5,30C31.5,29.448 31.052,29 30.5,29H17.5Z"/></svg>"#;
+
+icon_assets!(
+    MirrorIcons,
+    [
+        LayoutGrid,
+        Minus,
+        Plus,
+        RefreshCw,
+        Volume2,
+        VolumeX,
+        WindowClose,
+        WindowMinimize,
+        X,
+    ]
+);
+
+#[derive(Clone, Copy, Debug, Default)]
+struct MirrorAssets;
+
+impl AssetSource for MirrorAssets {
+    fn load(&self, path: &str) -> GpuiResult<Option<Cow<'static, [u8]>>> {
+        match path {
+            NAV_BACK_PATH => return Ok(Some(Cow::Borrowed(NAV_BACK_SVG))),
+            NAV_HOME_PATH => return Ok(Some(Cow::Borrowed(NAV_HOME_SVG))),
+            NAV_RECENT_PATH => return Ok(Some(Cow::Borrowed(NAV_RECENT_SVG))),
+            _ => {}
+        }
+        if let Some(bytes) = MirrorIcons.load(path)? {
+            return Ok(Some(bytes));
+        }
+        BaseAssets.load(path)
+    }
+
+    fn list(&self, path: &str) -> GpuiResult<Vec<SharedString>> {
+        let mut items = BaseAssets.list(path)?;
+        if path.is_empty() || path == "mirror-nav" {
+            items.push(SharedString::from(NAV_BACK_PATH));
+            items.push(SharedString::from(NAV_HOME_PATH));
+            items.push(SharedString::from(NAV_RECENT_PATH));
+        }
+        for extra in MirrorIcons.list(path)? {
+            if !items.contains(&extra) {
+                items.push(extra);
+            }
+        }
+        Ok(items)
+    }
+}
+
+fn mirror_icon(name: LucideIcon) -> Icon {
+    Icon::empty().path(name.path())
+}
 
 const MIRROR_WIN_W: f32 = 430.0;
 const MIRROR_WIN_H: f32 = 860.0;
-const CHROME_HEIGHT_PX: f32 = 86.0; // 40px titlebar + 46px toolbar
+const CHROME_HEIGHT_PX: f32 = 78.0; // 38px top strip + 40px bottom Android nav bar
 const MIN_WINDOW_SIDE_PX: f32 = 340.0;
 const ANDROID_KEY_HOME: u32 = 3;
 const ANDROID_KEY_BACK: u32 = 4;
@@ -47,11 +109,15 @@ pub struct LaunchConfig {
 
 #[derive(Clone, Copy)]
 struct MirrorPalette {
+    shell_bg: Hsla,
     canvas_bg: Hsla,
     bar_bg: Hsla,
     card_bg: Hsla,
     card_hover: Hsla,
+    subtle_btn: Hsla,
+    subtle_btn_hover: Hsla,
     border: Hsla,
+    bezel_border: Hsla,
     text_primary: Hsla,
     text_secondary: Hsla,
     text_muted: Hsla,
@@ -60,46 +126,31 @@ struct MirrorPalette {
     red: Hsla,
     red_soft: Hsla,
     green: Hsla,
-    green_soft: Hsla,
 }
 
 impl MirrorPalette {
-    fn build(is_dark: bool, accent_rgb: u32) -> Self {
+    /// Sleek matte dark phone bezel shell inspired by oplus-connect-gui's `cast_window.rs`,
+    /// framing mobile screens cleanly without harsh bright bars around dark video/games.
+    fn build(_is_dark: bool, accent_rgb: u32) -> Self {
         let accent: Hsla = rgb(accent_rgb).into();
-        if is_dark {
-            Self {
-                canvas_bg: rgb(0x111318).into(),
-                bar_bg: rgb(0x171A21).into(),
-                card_bg: rgb(0x1E222B).into(),
-                card_hover: rgb(0x282D38).into(),
-                border: rgb(0x2E3440).into(),
-                text_primary: rgb(0xF1F5F9).into(),
-                text_secondary: rgb(0xCBD5E1).into(),
-                text_muted: rgb(0x94A3B8).into(),
-                accent,
-                accent_soft: accent.opacity(0.18),
-                red: rgb(0xF87171).into(),
-                red_soft: Hsla::from(rgb(0xEF4444)).opacity(0.16),
-                green: rgb(0x4ADE80).into(),
-                green_soft: Hsla::from(rgb(0x22C55E)).opacity(0.16),
-            }
-        } else {
-            Self {
-                canvas_bg: rgb(0x0E1116).into(),
-                bar_bg: rgb(0xF8FAFC).into(),
-                card_bg: rgb(0xFFFFFF).into(),
-                card_hover: rgb(0xF1F5F9).into(),
-                border: rgb(0xE2E8F0).into(),
-                text_primary: rgb(0x0F172A).into(),
-                text_secondary: rgb(0x475569).into(),
-                text_muted: rgb(0x64748B).into(),
-                accent,
-                accent_soft: accent.opacity(0.12),
-                red: rgb(0xDC2626).into(),
-                red_soft: rgb(0xFEF2F2).into(),
-                green: rgb(0x15803D).into(),
-                green_soft: rgb(0xDCFCE7).into(),
-            }
+        Self {
+            shell_bg: rgb(0x1D1E23).into(),
+            canvas_bg: rgb(0x0B0C10).into(),
+            bar_bg: rgb(0x1D1E23).into(),
+            card_bg: rgb(0x25272E).into(),
+            card_hover: rgb(0x2F323B).into(),
+            subtle_btn: rgba(0xFFFFFF12).into(),
+            subtle_btn_hover: rgba(0xFFFFFF22).into(),
+            border: rgba(0xFFFFFF14).into(),
+            bezel_border: rgba(0xFFFFFF20).into(),
+            text_primary: rgb(0xF5F6F8).into(),
+            text_secondary: rgb(0xB4B6C0).into(),
+            text_muted: rgb(0x7D808D).into(),
+            accent,
+            accent_soft: accent.opacity(0.22),
+            red: rgb(0xF87171).into(),
+            red_soft: rgba(0xEF44442C).into(),
+            green: rgb(0x34D399).into(),
         }
     }
 }
@@ -732,14 +783,79 @@ impl Render for MirrorApp {
             "等待画面".into()
         };
 
+        let muted = self.audio_muted || self.volume_bp == 0;
+        let vol_pct = (self.volume_bp / 100).min(100);
+        let audio_active = self.preview_mode
+            || self.runtime.as_ref().is_some_and(|rt| rt.audio_active());
+        let audio_err = self.runtime.as_ref().and_then(|rt| rt.audio_error());
+
+        // Top minimalist control strip (38px): drag area + device/telemetry on left,
+        // circular icon controls (audio, volume, apps, refresh, min, close) on right.
+        let audio_pill = {
+            let kbd_focused = focused_btn == Some(3);
+            let is_alert = audio_err.is_some() || muted;
+            let pill_bg = if kbd_focused {
+                pal.accent_soft
+            } else if is_alert {
+                pal.red_soft
+            } else {
+                pal.subtle_btn
+            };
+            let icon_col = if kbd_focused {
+                pal.accent
+            } else if is_alert {
+                pal.red
+            } else {
+                pal.text_primary
+            };
+            let label = if audio_err.is_some() {
+                "异常".to_string()
+            } else if muted {
+                "静音".to_string()
+            } else {
+                format!("{vol_pct}%")
+            };
+            h_flex()
+                .id("btn-mute")
+                .h(px(26.0))
+                .px(px(8.0))
+                .rounded_full()
+                .bg(pill_bg)
+                .when(kbd_focused, |el| el.border_2().border_color(pal.accent))
+                .items_center()
+                .gap(px(4.5))
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.subtle_btn_hover))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_mute(cx);
+                }))
+                .child(
+                    mirror_icon(if is_alert {
+                        LucideIcon::VolumeX
+                    } else {
+                        LucideIcon::Volume2
+                    })
+                    .size(px(13.0))
+                    .text_color(icon_col),
+                )
+                .when(!is_alert && audio_active, |el| {
+                    el.child(div().size(px(5.0)).rounded_full().bg(pal.green))
+                })
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_semibold()
+                        .text_color(icon_col)
+                        .child(label),
+                )
+        };
+
         let titlebar = h_flex()
             .flex_shrink_0()
             .w_full()
-            .h(px(40.0))
-            .px(px(12.0))
-            .bg(pal.bar_bg)
-            .border_b_1()
-            .border_color(pal.border)
+            .h(px(38.0))
+            .px(px(10.0))
+            .bg(pal.shell_bg)
             .items_center()
             .justify_between()
             .gap(px(8.0))
@@ -749,25 +865,21 @@ impl Render for MirrorApp {
                     .h_full()
                     .min_w_0()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(7.0))
                     .window_control_area(WindowControlArea::Drag)
                     .child(
                         div()
+                            .size(px(7.0))
                             .flex_shrink_0()
-                            .h(px(22.0))
-                            .px(px(7.0))
-                            .rounded(px(6.0))
-                            .bg(pal.accent_soft)
-                            .flex()
-                            .items_center()
-                            .text_size(px(11.0))
-                            .font_semibold()
-                            .text_color(pal.accent)
-                            .child("妙享桌面"),
+                            .rounded_full()
+                            .bg(if self.current_frame.is_some() {
+                                pal.green
+                            } else {
+                                pal.text_muted
+                            }),
                     )
                     .child(
                         div()
-                            .flex_1()
                             .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap()
@@ -780,109 +892,135 @@ impl Render for MirrorApp {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .px(px(7.0))
-                            .py(px(1.5))
-                            .rounded_full()
-                            .bg(if toolbar_focused {
-                                pal.accent_soft
-                            } else {
-                                pal.card_bg
-                            })
-                            .border_1()
-                            .border_color(if toolbar_focused {
-                                pal.accent
-                            } else {
-                                pal.border
-                            })
-                            .text_size(px(10.0))
-                            .font_semibold()
-                            .text_color(if toolbar_focused {
-                                pal.accent
-                            } else {
-                                pal.text_muted
-                            })
-                            .child(if toolbar_focused {
-                                "工具栏焦点 · Esc 返回"
-                            } else {
-                                "F6 工具栏"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(7.0))
-                            .py(px(1.5))
-                            .rounded_full()
-                            .bg(if self.current_frame.is_some() {
-                                pal.green_soft
-                            } else {
-                                pal.card_bg
-                            })
-                            .border_1()
-                            .border_color(pal.border)
                             .text_size(px(10.5))
-                            .font_semibold()
-                            .text_color(if self.current_frame.is_some() {
-                                pal.green
-                            } else {
-                                pal.text_muted
-                            })
+                            .text_color(pal.text_muted)
                             .child(live_badge),
-                    ),
+                    )
+                    .when(toolbar_focused, |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(7.0))
+                                .py(px(1.5))
+                                .rounded_full()
+                                .bg(pal.accent_soft)
+                                .border_1()
+                                .border_color(pal.accent)
+                                .text_size(px(10.0))
+                                .font_semibold()
+                                .text_color(pal.accent)
+                                .child("工具栏焦点 · Esc 返回"),
+                        )
+                    }),
             )
             .child(
                 h_flex()
                     .flex_shrink_0()
                     .items_center()
-                    .gap(px(2.0))
+                    .gap(px(4.0))
+                    .child(audio_pill)
+                    .child(top_circle_icon_btn(
+                        "btn-vol-down",
+                        LucideIcon::Minus,
+                        focused_btn == Some(4),
+                        false,
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.adjust_volume(-800, cx);
+                        }),
+                    ))
+                    .child(top_circle_icon_btn(
+                        "btn-vol-up",
+                        LucideIcon::Plus,
+                        focused_btn == Some(5),
+                        false,
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.adjust_volume(800, cx);
+                        }),
+                    ))
+                    .child(top_circle_icon_btn(
+                        "btn-apps",
+                        LucideIcon::LayoutGrid,
+                        focused_btn == Some(6),
+                        self.show_apps_drawer,
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_apps_drawer(cx);
+                        }),
+                    ))
+                    .child(top_circle_icon_btn(
+                        "btn-idr",
+                        LucideIcon::RefreshCw,
+                        focused_btn == Some(7),
+                        false,
+                        pal,
+                        cx.listener(|this, _, _, _| {
+                            this.send_action(MirrorAction::RequestKeyframe);
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .h(px(14.0))
+                            .w(px(1.0))
+                            .mx(px(2.0))
+                            .bg(pal.border),
+                    )
                     .child(
                         div()
                             .id("mirror-min-win")
-                            .h(px(26.0))
-                            .w(px(26.0))
-                            .rounded(px(6.0))
+                            .size(px(24.0))
+                            .rounded_full()
+                            .bg(pal.subtle_btn)
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .text_size(px(13.0))
-                            .text_color(pal.text_secondary)
-                            .hover(move |s| s.bg(pal.card_hover).text_color(pal.text_primary))
+                            .hover(move |s| s.bg(pal.subtle_btn_hover))
                             .on_click(|_, window, _| {
                                 window.minimize_window();
                             })
-                            .child("−"),
+                            .child(
+                                mirror_icon(LucideIcon::WindowMinimize)
+                                    .size(px(12.0))
+                                    .text_color(pal.text_secondary),
+                            ),
                     )
                     .child(
                         div()
                             .id("mirror-close-win")
-                            .h(px(26.0))
-                            .w(px(26.0))
-                            .rounded(px(6.0))
+                            .size(px(24.0))
+                            .rounded_full()
+                            .bg(pal.subtle_btn)
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .text_size(px(14.0))
-                            .text_color(pal.text_secondary)
-                            .hover(move |s| s.bg(pal.red_soft).text_color(pal.red))
+                            .hover(move |s| s.bg(pal.red_soft))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.send_action(MirrorAction::Shutdown);
                                 window.remove_window();
                                 cx.quit();
                             }))
-                            .child("×"),
+                            .child(
+                                mirror_icon(LucideIcon::X)
+                                    .size(px(12.5))
+                                    .text_color(pal.text_secondary),
+                            ),
                     ),
             );
 
+        // Rounded phone screen bezel container (oplus-connect cast_window style).
+        // `stage_bounds` is measured on the inner video container so touch mapping stays exact.
         let bounds_ref = self.stage_bounds.clone();
-        let stage = div()
+        let screen_viewport = div()
             .id("mirror-stage")
             .relative()
-            .flex_1()
-            .min_h_0()
-            .w_full()
+            .size_full()
+            .rounded(px(18.0))
             .bg(pal.canvas_bg)
+            .border_1()
+            .border_color(pal.bezel_border)
             .flex()
             .items_center()
             .justify_center()
@@ -1010,125 +1148,68 @@ impl Render for MirrorApp {
                 el.child(self.render_apps_drawer(pal, cx))
             });
 
-        let mute_btn = {
-            let muted = self.audio_muted || self.volume_bp == 0;
-            let vol_pct = (self.volume_bp / 100).min(100);
-            let audio_active = self.preview_mode
-                || self.runtime.as_ref().is_some_and(|rt| rt.audio_active());
-            let audio_err = self.runtime.as_ref().and_then(|rt| rt.audio_error());
-            let kbd_focused = focused_btn == Some(3);
-            let bg = if audio_err.is_some() || muted {
-                pal.red_soft
-            } else {
-                pal.card_bg
-            };
-            let fg = if audio_err.is_some() || muted {
-                pal.red
-            } else {
-                pal.text_primary
-            };
-            let border = if kbd_focused {
-                pal.accent
-            } else if audio_err.is_some() || muted {
-                pal.red
-            } else {
-                pal.border
-            };
-            let label = if audio_err.is_some() {
-                "音频异常".to_string()
-            } else if muted {
-                "已静音".to_string()
-            } else {
-                format!("音量 {vol_pct}%")
-            };
-            div()
-                .id("btn-mute")
-                .h(px(28.0))
-                .px(px(8.0))
-                .rounded(px(7.0))
-                .bg(bg)
-                .when(kbd_focused, |el| el.border_2())
-                .when(!kbd_focused, |el| el.border_1())
-                .border_color(border)
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(5.0))
-                .cursor_pointer()
-                .whitespace_nowrap()
-                .text_size(px(11.0))
-                .font_semibold()
-                .text_color(fg)
-                .hover(move |s| s.bg(pal.card_hover))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_mute(cx);
-                }))
-                .when(!muted && audio_err.is_none() && audio_active, |el| {
-                    el.child(div().h(px(6.0)).w(px(6.0)).rounded_full().bg(pal.green))
-                })
-                .child(label)
-        };
+        let stage = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .px(px(8.0))
+            .bg(pal.shell_bg)
+            .child(screen_viewport);
 
-        let toolbar = h_flex()
+        // Bottom centered Android 3-key navigation bar with SVG sysbar glyphs
+        // (modeled directly on oplus-connect-gui's `cast_window.rs` nav_bar).
+        let nav_bar = h_flex()
             .id("mirror-local-toolbar")
             .flex_shrink_0()
             .w_full()
-            .h(px(46.0))
+            .h(px(40.0))
             .px(px(10.0))
-            .bg(pal.bar_bg)
+            .bg(pal.shell_bg)
             .when(toolbar_focused, |el| {
                 el.border_t_2().border_color(pal.accent)
             })
-            .when(!toolbar_focused, |el| {
-                el.border_t_1().border_color(pal.border)
-            })
             .track_focus(&self.toolbar_focus_handle)
             .items_center()
-            .justify_between()
-            .gap(px(4.0))
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(tool_btn("btn-back", "返回", focused_btn == Some(0), pal, cx.listener(|this, _, _, _| {
-                        this.tap_android_key(ANDROID_KEY_BACK);
-                    })))
-                    .child(tool_btn("btn-home", "主页", focused_btn == Some(1), pal, cx.listener(|this, _, _, _| {
-                        this.tap_android_key(ANDROID_KEY_HOME);
-                    })))
-                    .child(tool_btn("btn-recents", "多任务", focused_btn == Some(2), pal, cx.listener(|this, _, _, _| {
-                        this.tap_android_key(ANDROID_KEY_APP_SWITCH);
-                    }))),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(mute_btn)
-                    .child(tool_btn("btn-vol-down", "音量-", focused_btn == Some(4), pal, cx.listener(|this, _, _, cx| {
-                        this.adjust_volume(-800, cx);
-                    })))
-                    .child(tool_btn("btn-vol-up", "音量+", focused_btn == Some(5), pal, cx.listener(|this, _, _, cx| {
-                        this.adjust_volume(800, cx);
-                    })))
-                    .child(tool_btn("btn-apps", "应用", focused_btn == Some(6), pal, cx.listener(|this, _, _, cx| {
-                        this.toggle_apps_drawer(cx);
-                    })))
-                    .child(tool_btn("btn-idr", "刷新", focused_btn == Some(7), pal, cx.listener(|this, _, _, _| {
-                        this.send_action(MirrorAction::RequestKeyframe);
-                    }))),
-            );
+            .justify_center()
+            .gap(px(12.0))
+            .child(android_nav_btn(
+                "btn-back",
+                NAV_BACK_PATH,
+                focused_btn == Some(0),
+                pal,
+                cx.listener(|this, _, _, _| {
+                    this.tap_android_key(ANDROID_KEY_BACK);
+                }),
+            ))
+            .child(android_nav_btn(
+                "btn-home",
+                NAV_HOME_PATH,
+                focused_btn == Some(1),
+                pal,
+                cx.listener(|this, _, _, _| {
+                    this.tap_android_key(ANDROID_KEY_HOME);
+                }),
+            ))
+            .child(android_nav_btn(
+                "btn-recents",
+                NAV_RECENT_PATH,
+                focused_btn == Some(2),
+                pal,
+                cx.listener(|this, _, _, _| {
+                    this.tap_android_key(ANDROID_KEY_APP_SWITCH);
+                }),
+            ));
 
         let _ = window;
         v_flex()
             .size_full()
-            .bg(pal.canvas_bg)
+            .bg(pal.shell_bg)
             .font_family(preferred_ui_font())
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_key_up(cx.listener(Self::handle_key_up))
             .child(titlebar)
             .child(stage)
-            .child(toolbar)
+            .child(nav_bar)
     }
 }
 
@@ -1327,32 +1408,77 @@ impl MirrorApp {
     }
 }
 
-fn tool_btn(
+fn top_circle_icon_btn(
     id: &'static str,
-    label: &'static str,
+    icon_name: LucideIcon,
+    kbd_focused: bool,
+    active: bool,
+    pal: MirrorPalette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let highlighted = kbd_focused || active;
+    div()
+        .id(id)
+        .size(px(26.0))
+        .rounded_full()
+        .bg(if highlighted {
+            pal.accent_soft
+        } else {
+            pal.subtle_btn
+        })
+        .when(kbd_focused, |el| el.border_2().border_color(pal.accent))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(pal.subtle_btn_hover))
+        .on_click(on_click)
+        .child(
+            mirror_icon(icon_name)
+                .size(px(13.0))
+                .text_color(if highlighted {
+                    pal.accent
+                } else {
+                    pal.text_secondary
+                }),
+        )
+}
+
+fn android_nav_btn(
+    id: &'static str,
+    svg_path: &'static str,
     kbd_focused: bool,
     pal: MirrorPalette,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
+        .flex_1()
+        .max_w(px(88.0))
         .h(px(28.0))
-        .px(px(8.0))
-        .rounded(px(7.0))
-        .bg(if kbd_focused { pal.accent_soft } else { pal.card_bg })
+        .rounded(px(8.0))
+        .bg(if kbd_focused {
+            pal.accent_soft
+        } else {
+            gpui_kit::transparent_black()
+        })
         .when(kbd_focused, |el| el.border_2().border_color(pal.accent))
-        .when(!kbd_focused, |el| el.border_1().border_color(pal.border))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .whitespace_nowrap()
-        .text_size(px(11.0))
-        .font_semibold()
-        .text_color(if kbd_focused { pal.accent } else { pal.text_primary })
-        .hover(move |s| s.bg(pal.card_hover))
+        .hover(move |s| s.bg(pal.subtle_btn))
         .on_click(on_click)
-        .child(label)
+        .child(
+            Icon::empty()
+                .path(svg_path)
+                .size(px(15.5))
+                .text_color(if kbd_focused {
+                    pal.accent
+                } else {
+                    pal.text_secondary
+                }),
+        )
 }
 
 /// Map a window pointer `(px, py)` inside a letterboxed `ObjectFit::Contain` stage rect
@@ -1475,7 +1601,7 @@ fn map_key_name_to_android(key: &str) -> Option<u32> {
 
 pub fn run_mirror_window(cfg: LaunchConfig) -> Result<()> {
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(MirrorAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             let win_size = size(px(MIRROR_WIN_W), px(MIRROR_WIN_H));

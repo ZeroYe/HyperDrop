@@ -40,24 +40,31 @@ pub fn render_settings_page(
         NavPage::Diagnostics => render_diagnostics(app, pal, cx).into_any_element(),
         NavPage::About => render_about(app, pal, cx).into_any_element(),
         NavPage::Plugins => super::plugins::render_plugins_page(app, pal, cx).into_any_element(),
-        NavPage::Home => home::render_home_page(app, pal, cx).into_any_element(),
+        NavPage::TransferHub => home::render_file_transfer_page(app, pal, cx).into_any_element(),
+        NavPage::Home => home::render_devices_hub_page(app, pal, cx).into_any_element(),
     }
 }
 
 fn page_header(title: &'static str, subtitle: &'static str, pal: Palette) -> impl IntoElement {
-    v_flex()
+    h_flex()
         .w_full()
-        .gap(px(2.0))
-        .pb(px(4.0))
+        .items_baseline()
+        .gap(px(8.0))
+        .pb(px(2.0))
         .child(
             div()
-                .text_size(px(18.0))
-                .font_bold()
+                .text_size(px(14.0))
+                .font_semibold()
                 .text_color(pal.text_primary)
                 .child(title),
         )
         .child(
             div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
                 .text_size(px(12.0))
                 .text_color(pal.text_muted)
                 .child(subtitle),
@@ -67,7 +74,8 @@ fn page_header(title: &'static str, subtitle: &'static str, pal: Palette) -> imp
 fn section_title(label: &'static str, pal: Palette) -> impl IntoElement {
     div()
         .pt(px(4.0))
-        .text_size(px(11.5))
+        .px(px(4.0))
+        .text_size(px(12.0))
         .font_semibold()
         .text_color(pal.text_muted)
         .child(label)
@@ -76,10 +84,11 @@ fn section_title(label: &'static str, pal: Palette) -> impl IntoElement {
 fn setting_card(pal: Palette) -> gpui_kit::Div {
     v_flex()
         .w_full()
-        .rounded(px(pal.radius))
-        .bg(pal.card_bg)
+        .rounded(px(theme::RADIUS_CARD_LG))
+        .bg(pal.elevated_bg)
         .border_1()
         .border_color(pal.border)
+        .shadow(pal.card_shadows())
         .overflow_hidden()
 }
 
@@ -995,24 +1004,13 @@ fn render_history(
     pal: Palette,
     cx: &mut Context<HyperDropApp>,
 ) -> impl IntoElement {
-    let recv_dir = app.config.receive_dir.clone();
-    let filtered: Vec<_> = app
-        .history
-        .iter()
-        .filter(|r| match app.history_filter {
-            HistoryFilter::All => true,
-            HistoryFilter::Received => !r.is_sent,
-            HistoryFilter::Sent => r.is_sent,
-        })
-        .cloned()
-        .collect();
+    let filtered = app.filtered_history_records();
 
     let filter_pills = h_flex()
-        .p(px(2.0))
-        .rounded(px(8.0))
-        .bg(pal.card_subtle)
-        .border_1()
-        .border_color(pal.border)
+        .p(px(2.5))
+        .rounded_full()
+        .bg(pal.list_control)
+        .gap(px(2.0))
         .child(seg_pill(
             "hist-f-all".into(),
             "全部",
@@ -1020,6 +1018,7 @@ fn render_history(
             pal,
             cx.listener(|this, _, _, cx| {
                 this.history_filter = HistoryFilter::All;
+                this.selected_history_idx = None;
                 cx.notify();
             }),
         ))
@@ -1030,6 +1029,7 @@ fn render_history(
             pal,
             cx.listener(|this, _, _, cx| {
                 this.history_filter = HistoryFilter::Received;
+                this.selected_history_idx = None;
                 cx.notify();
             }),
         ))
@@ -1040,6 +1040,7 @@ fn render_history(
             pal,
             cx.listener(|this, _, _, cx| {
                 this.history_filter = HistoryFilter::Sent;
+                this.selected_history_idx = None;
                 cx.notify();
             }),
         ));
@@ -1049,24 +1050,24 @@ fn render_history(
         list_card = list_card.child(
             v_flex()
                 .w_full()
-                .py(px(44.0))
+                .py(px(48.0))
                 .items_center()
                 .gap(px(8.0))
                 .child(
                     theme::icon(AppIcon::Clock)
-                        .size(px(24.0))
+                        .size(px(26.0))
                         .text_color(pal.text_muted),
                 )
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(px(14.0))
                         .font_semibold()
                         .text_color(pal.text_primary)
                         .child("暂无匹配的传输历史"),
                 )
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(12.0))
                         .text_color(pal.text_muted)
                         .child("完成发送或接收文件后，记录会自动保存在这里"),
                 ),
@@ -1074,8 +1075,12 @@ fn render_history(
     } else {
         let len = filtered.len();
         for (idx, rec) in filtered.into_iter().enumerate() {
+            let selected = app.selected_history_idx == Some(idx);
             let open_p = rec.path.clone();
             let reveal_p = rec.path.clone();
+            let copy_p = rec.path.display().to_string();
+            let copy_title = rec.display_title();
+            let del_id = rec.id.clone();
             let dir_label = if rec.is_sent {
                 format!("发送至 {}", rec.peer_name)
             } else {
@@ -1092,30 +1097,52 @@ fn render_history(
             };
 
             let mut row = h_flex()
+                .id(gpui_kit::SharedString::from(format!("hist-row-{idx}")))
+                .relative()
                 .w_full()
-                .px(px(14.0))
+                .min_h(px(62.0))
+                .px(px(16.0))
                 .py(px(10.0))
                 .items_center()
                 .justify_between()
-                .gap(px(10.0))
-                .hover(move |s| s.bg(pal.card_hover));
+                .gap(px(12.0))
+                .cursor_pointer()
+                .when(selected, |el| el.bg(pal.selection_overlay))
+                .when(!selected, |el| el.hover(move |s| s.bg(pal.card_hover)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.selected_history_idx = Some(idx);
+                    this.history_notice = None;
+                    cx.notify();
+                }));
 
             if idx + 1 < len {
                 row = row.border_b_1().border_color(pal.divider);
             }
 
             row = row
+                .when(selected, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(10.0))
+                            .bottom(px(10.0))
+                            .w(px(3.0))
+                            .rounded_r(px(3.0))
+                            .bg(pal.accent),
+                    )
+                })
                 .child(
                     h_flex()
                         .flex_1()
                         .min_w_0()
                         .items_center()
-                        .gap(px(10.0))
+                        .gap(px(12.0))
                         .child(
                             div()
-                                .h(px(32.0))
-                                .w(px(32.0))
-                                .rounded(px(9.0))
+                                .size(px(36.0))
+                                .flex_shrink_0()
+                                .rounded(px(10.0))
                                 .bg(if rec.failed {
                                     pal.red_soft
                                 } else if rec.is_sent {
@@ -1134,7 +1161,7 @@ fn render_history(
                                     } else {
                                         AppIcon::ArrowDownLeft
                                     })
-                                    .size(px(15.0))
+                                    .size(px(16.0))
                                     .text_color(if rec.failed {
                                         pal.red
                                     } else if rec.is_sent {
@@ -1154,8 +1181,8 @@ fn render_history(
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis()
-                                        .text_size(px(12.5))
-                                        .font_semibold()
+                                        .text_size(px(13.5))
+                                        .font_medium()
                                         .text_color(pal.text_primary)
                                         .child(rec.display_title()),
                                 )
@@ -1164,7 +1191,7 @@ fn render_history(
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis()
-                                        .text_size(px(11.0))
+                                        .text_size(px(11.5))
                                         .text_color(if rec.failed {
                                             pal.red
                                         } else {
@@ -1174,16 +1201,18 @@ fn render_history(
                                 ),
                         ),
                 )
-                .when(!rec.failed, |el| {
-                    el.child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(home::icon_action_btn(
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(4.0))
+                        .when(!rec.failed, |el| {
+                            el.child(home::icon_action_btn(
                                 format!("hist-open-{idx}"),
                                 AppIcon::ExternalLink,
                                 pal,
                                 cx.listener(move |_, _, _, cx| {
+                                    cx.stop_propagation();
                                     if open_p.exists() {
                                         cx.open_with_system(&open_p);
                                     }
@@ -1194,13 +1223,34 @@ fn render_history(
                                 AppIcon::FolderOpen,
                                 pal,
                                 cx.listener(move |_, _, _, cx| {
+                                    cx.stop_propagation();
                                     if reveal_p.exists() {
                                         cx.reveal_path(&reveal_p);
                                     }
                                 }),
-                            )),
-                    )
-                });
+                            ))
+                        })
+                        .child(home::icon_action_btn(
+                            format!("hist-copy-{idx}"),
+                            AppIcon::Copy,
+                            pal,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_p.clone()));
+                                this.history_notice = Some(format!("已复制路径：{copy_title}"));
+                                cx.notify();
+                            }),
+                        ))
+                        .child(home::icon_action_btn(
+                            format!("hist-del-{idx}"),
+                            AppIcon::Trash,
+                            pal,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.delete_history_entry(del_id.clone(), cx);
+                            }),
+                        )),
+                );
 
             list_card = list_card.child(row);
         }
@@ -1208,45 +1258,48 @@ fn render_history(
 
     v_flex()
         .w_full()
-        .p(px(20.0))
+        .px(px(24.0))
+        .pt(px(6.0))
+        .pb(px(24.0))
         .gap(px(12.0))
-        .child(page_header(
-            "传输历史",
-            "最多保留最近 100 条收发记录，支持快速打开或定位原文件",
-            pal,
-        ))
         .child(
             h_flex()
                 .w_full()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(10.0))
                 .child(filter_pills)
                 .child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            Button::new("hist-open-folder")
-                                .ghost()
-                                .label("打开接收目录")
-                                .on_click(move |_, _, cx| {
-                                    let _ = std::fs::create_dir_all(&recv_dir);
-                                    cx.open_with_system(&recv_dir);
-                                }),
-                        )
-                        .when(!app.history.is_empty(), |el| {
-                            el.child(
-                                Button::new("hist-clear")
-                                    .ghost()
-                                    .label("清空记录")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.clear_history(cx);
-                                    })),
-                            )
-                        }),
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(pal.text_muted)
+                        .child("↑↓ 选择 · Enter 打开 · Ctrl+C 复制路径 · Del 删除"),
                 ),
         )
+        .when_some(app.history_notice.as_ref(), |el, note| {
+            el.child(
+                h_flex()
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .rounded(px(theme::RADIUS_CARD_SM))
+                    .bg(pal.accent_soft)
+                    .border_1()
+                    .border_color(pal.accent_border)
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(
+                        theme::icon(AppIcon::Check)
+                            .size(px(13.0))
+                            .text_color(pal.accent),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(pal.text_primary)
+                            .child(note.clone()),
+                    ),
+            )
+        })
         .child(list_card)
 }
 
@@ -2282,23 +2335,23 @@ fn seg_pill(
     let mut el = div()
         .id(gpui_kit::SharedString::from(id))
         .h(px(25.0))
-        .px(px(10.0))
-        .rounded(px(6.0))
+        .px(px(11.0))
+        .rounded_full()
         .flex()
         .items_center()
         .cursor_pointer()
-        .text_size(px(11.5))
+        .text_size(px(12.0))
         .on_click(on_click);
 
     if active {
         el = el
-            .bg(pal.card_bg)
+            .bg(pal.segmented_active_bg)
             .font_semibold()
-            .text_color(pal.accent)
+            .text_color(pal.text_primary)
             .shadow_xs();
     } else {
         el = el
-            .text_color(pal.text_muted)
+            .text_color(pal.text_secondary)
             .hover(move |s| s.text_color(pal.text_primary));
     }
 

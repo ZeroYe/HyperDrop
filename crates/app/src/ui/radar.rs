@@ -344,7 +344,7 @@ pub fn render_nearby_devices(
     }
 }
 
-fn render_radar_card(
+pub(crate) fn render_radar_card(
     app: &HyperDropApp,
     pal: Palette,
     id_prefix: &'static str,
@@ -775,7 +775,7 @@ fn render_radar_card(
 
 /// Inline failure inspection card surfaced when clicking a device's red warning icon
 /// (modeled on oplus-connect-gui's cast/device error details feedback).
-fn render_device_issue_panel(
+pub(crate) fn render_device_issue_panel(
     id_prefix: &'static str,
     peer_key: (std::net::Ipv4Addr, u16),
     peer_name: &str,
@@ -883,7 +883,7 @@ fn render_device_issue_panel(
         )
 }
 
-fn render_device_list_card(
+pub(crate) fn render_device_list_card(
     app: &HyperDropApp,
     pal: Palette,
     id_prefix: &'static str,
@@ -893,10 +893,11 @@ fn render_device_list_card(
         return v_flex()
             .id(gpui_kit::SharedString::from(format!("{id_prefix}-list-card")))
             .w_full()
-            .rounded(px(pal.radius))
-            .bg(pal.card_bg)
+            .rounded(px(theme::RADIUS_CARD_LG))
+            .bg(pal.elevated_bg)
             .border_1()
             .border_color(pal.border)
+            .shadow(pal.card_shadows())
             .overflow_hidden()
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 this.add_paths_to_queue(paths.paths(), cx);
@@ -963,7 +964,7 @@ fn render_device_list_card(
     let mut stack = v_flex()
         .id(gpui_kit::SharedString::from(format!("{id_prefix}-list-card")))
         .w_full()
-        .gap(px(8.0))
+        .gap(px(10.0))
         .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
             cx.stop_propagation();
             this.handle_general_file_drop(paths.paths(), window, cx);
@@ -1003,7 +1004,7 @@ fn render_device_list_card(
         let card_bg = if is_selected {
             pal.selection_bg
         } else {
-            pal.card_bg
+            pal.elevated_bg
         };
         let card_border = if peer_issue.is_some() {
             pal.red_border
@@ -1024,13 +1025,14 @@ fn render_device_list_card(
                 "{id_prefix}-list-row-{idx}"
             )))
             .w_full()
-            .px(px(14.0))
-            .py(px(12.0))
+            .px(px(16.0))
+            .py(px(13.0))
             .gap(px(9.0))
-            .rounded(px(pal.radius))
+            .rounded(px(theme::RADIUS_CARD_LG))
             .bg(card_bg)
             .border_1()
             .border_color(card_border)
+            .shadow(pal.card_shadows())
             .cursor_pointer()
             .hover(move |s| {
                 s.bg(if is_selected {
@@ -1038,6 +1040,11 @@ fn render_device_list_card(
                 } else {
                     pal.card_hover
                 })
+            })
+            .drag_over::<ExternalPaths>(move |s, _, _, _| {
+                s.bg(pal.drop_soft)
+                    .border_2()
+                    .border_color(pal.drop_border)
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.select_peer(peer_key, cx);
