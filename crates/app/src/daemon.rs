@@ -4,7 +4,7 @@
 //! cross-device clipboard sync with zero idle churn.
 use hyperdrop_core::{
     Account, AccountRecord, AccountStore, AppConfig, CloudPcDevice, ConnectOptions, DeviceProfile,
-    QrLogin, ServiceRegion, Session, TransferHistory, TransferRecord,
+    PhoneControl, PhoneStatus, QrLogin, ServiceRegion, Session, TransferHistory, TransferRecord,
     clipboard::{Clipboard, ClipboardContent, ClipboardFile},
     discovery::{self, DeviceEndpoint, MdnsEvent, MdnsWatcher},
     identity::qr::fetch_user_profile,
@@ -63,6 +63,10 @@ pub enum DaemonCommand {
         peer: Option<DeviceEndpoint>,
         package: Option<String>,
     },
+    RingPhone {
+        peer_key: PeerKey,
+        enabled: bool,
+    },
     StartService,
     Shutdown,
 }
@@ -99,6 +103,7 @@ pub enum DaemonEvent {
     CloudActionResult { ok: bool, message: String },
     DevicesUpdated(Vec<DeviceEndpoint>),
     ConnectedPeersUpdated(Vec<PeerKey>),
+    PhoneStatusesUpdated(Vec<(PeerKey, PhoneStatus)>),
     HistoryUpdated(Vec<TransferRecord>),
     ConfigUpdated(AppConfig),
     NavigateTo(String),
@@ -196,12 +201,18 @@ struct ConnectedPeer {
     events: tokio::sync::broadcast::Receiver<SessionEvent>,
     receive_task: tokio::task::JoinHandle<()>,
     clipboard_task: tokio::task::JoinHandle<()>,
+    phone_control: Option<Arc<PhoneControl>>,
+    phone_watch_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ConnectedPeer {
     fn abort_workers(self) -> Session {
         self.receive_task.abort();
         self.clipboard_task.abort();
+        if let Some(t) = self.phone_watch_task {
+            t.abort();
+        }
+        drop(self.phone_control);
         self.session
     }
 }
@@ -315,6 +326,8 @@ where
                 let store = AccountStore::default_store();
                 let mut active_account: Option<(AccountRecord, Account)> = None;
                 let mut sessions: BTreeMap<PeerKey, ConnectedPeer> = BTreeMap::new();
+                let phone_statuses: Arc<Mutex<BTreeMap<PeerKey, PhoneStatus>>> =
+                    Arc::new(Mutex::new(BTreeMap::new()));
                 let mut connecting: BTreeSet<PeerKey> = BTreeSet::new();
                 let mut connect_backoff: BTreeMap<PeerKey, (u32, Instant)> = BTreeMap::new();
                 let mut devices_by_instance: BTreeMap<String, DeviceEndpoint> = BTreeMap::new();
@@ -431,10 +444,24 @@ where
                         emit_fn(DaemonEvent::DevicesUpdated(dedup.into_values().collect()));
                     };
 
-                let broadcast_connected =
-                    |pool: &BTreeMap<PeerKey, ConnectedPeer>, emit_fn: &dyn Fn(DaemonEvent)| {
+                let broadcast_connected = {
+                    let phone_statuses = phone_statuses.clone();
+                    move |pool: &BTreeMap<PeerKey, ConnectedPeer>, emit_fn: &dyn Fn(DaemonEvent)| {
                         let keys: Vec<PeerKey> = pool.keys().copied().collect();
                         emit_fn(DaemonEvent::ConnectedPeersUpdated(keys));
+                        let pruned_snapshot: Option<Vec<(PeerKey, PhoneStatus)>> = {
+                            let mut map = lock_unpoisoned(&phone_statuses);
+                            let before = map.len();
+                            map.retain(|k, _| pool.contains_key(k));
+                            if map.len() != before {
+                                Some(map.iter().map(|(&k, &v)| (k, v)).collect())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(list) = pruned_snapshot {
+                            emit_fn(DaemonEvent::PhoneStatusesUpdated(list));
+                        }
                         if pool.is_empty() {
                             emit_fn(DaemonEvent::SessionState(
                                 "后台服务运行中，正在监听附近设备…".into(),
@@ -456,7 +483,8 @@ where
                                 names.join("、")
                             )));
                         }
-                    };
+                    }
+                };
 
                 let schedule_connect = |ep: DeviceEndpoint,
                                         acc: &Account,
@@ -583,7 +611,7 @@ where
                                         key,
                                         &sess,
                                         ep.name.clone(),
-                                        dev_name,
+                                        dev_name.clone(),
                                         cfg.clone(),
                                         history.clone(),
                                         cb_state.clone(),
@@ -591,6 +619,29 @@ where
                                         next_transfer_id.clone(),
                                         emit.clone(),
                                     );
+                                    let phone_control =
+                                        PhoneControl::start(&sess, dev_name).map(Arc::new);
+                                    let phone_watch_task = phone_control.as_ref().map(|ctrl| {
+                                        let mut rx = ctrl.subscribe();
+                                        let map_arc = phone_statuses.clone();
+                                        let emit_p = emit.clone();
+                                        tokio::spawn(async move {
+                                            loop {
+                                                let st = *rx.borrow_and_update();
+                                                if st.battery.is_some() || st.ringing.is_some() {
+                                                    let snapshot: Vec<(PeerKey, PhoneStatus)> = {
+                                                        let mut map = lock_unpoisoned(&map_arc);
+                                                        map.insert(key, st);
+                                                        map.iter().map(|(&k, &v)| (k, v)).collect()
+                                                    };
+                                                    emit_p(DaemonEvent::PhoneStatusesUpdated(snapshot));
+                                                }
+                                                if rx.changed().await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        })
+                                    });
                                     emit(DaemonEvent::Log(format!(
                                         "Lyra 会话建立成功：{} ({})",
                                         ep.name, ep.ip
@@ -603,6 +654,8 @@ where
                                             events,
                                             receive_task,
                                             clipboard_task,
+                                            phone_control,
+                                            phone_watch_task,
                                         },
                                     );
                                     broadcast_connected(&sessions, &emit);
@@ -765,7 +818,9 @@ where
                                         }
                                     }
                                     if sessions.is_empty() {
+                                        lock_unpoisoned(&phone_statuses).clear();
                                         emit(DaemonEvent::ConnectedPeersUpdated(Vec::new()));
+                                        emit(DaemonEvent::PhoneStatusesUpdated(Vec::new()));
                                         emit(DaemonEvent::SessionState(
                                             "网络已切换，正在重新搜索设备…".into(),
                                         ));
@@ -910,9 +965,11 @@ where
                                         host.set_account(None);
                                     }
                                     sync_plugin_host(&plugin_host, &devices_by_instance, &sessions);
+                                    lock_unpoisoned(&phone_statuses).clear();
                                     emit(DaemonEvent::AccountUpdated(None));
                                     emit(DaemonEvent::CloudPcsUpdated(Vec::new()));
                                     emit(DaemonEvent::ConnectedPeersUpdated(Vec::new()));
+                                    emit(DaemonEvent::PhoneStatusesUpdated(Vec::new()));
                                     emit(DaemonEvent::SessionState("未登录".into()));
                                     emit(DaemonEvent::Log("已退出当前小米账号并解绑云端与本机设备证书。".into()));
                                 }
@@ -1883,6 +1940,32 @@ where
                                             emit(DaemonEvent::Log(msg));
                                         }
                                     }
+                                }
+                                DaemonCommand::RingPhone { peer_key, enabled } => {
+                                    let Some(peer) = sessions.get(&peer_key) else {
+                                        emit(DaemonEvent::Log("响铃失败：目标设备未连接。".into()));
+                                        continue;
+                                    };
+                                    let peer_name = peer.endpoint.name.clone();
+                                    let Some(ctrl) = peer.phone_control.clone() else {
+                                        emit(DaemonEvent::Log(format!(
+                                            "{peer_name} 当前不支持远程响铃控制。"
+                                        )));
+                                        continue;
+                                    };
+                                    let emit_r = emit.clone();
+                                    tokio::spawn(async move {
+                                        match ctrl.set_ringing(enabled).await {
+                                            Ok(()) => emit_r(DaemonEvent::Log(if enabled {
+                                                format!("已触发 {peer_name} 响铃寻机。")
+                                            } else {
+                                                format!("已停止 {peer_name} 响铃。")
+                                            })),
+                                            Err(err) => emit_r(DaemonEvent::Log(format!(
+                                                "{peer_name} 响铃控制失败：{err:#}"
+                                            ))),
+                                        }
+                                    });
                                 }
                                 DaemonCommand::StartService => {
                                     if !service_running {

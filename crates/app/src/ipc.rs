@@ -74,6 +74,7 @@ pub struct DaemonSnapshot {
     pub account: Option<hyperdrop_core::AccountRecord>,
     pub devices: Vec<hyperdrop_core::discovery::DeviceEndpoint>,
     pub connected_peers: Vec<(Ipv4Addr, u16)>,
+    pub phone_statuses: Vec<((Ipv4Addr, u16), hyperdrop_core::PhoneStatus)>,
     pub history: Vec<TransferRecord>,
     pub config: Option<AppConfig>,
     pub pending_send_files: Vec<PathBuf>,
@@ -90,6 +91,7 @@ impl DaemonSnapshot {
             DaemonEvent::AccountUpdated(a) => self.account = a.clone(),
             DaemonEvent::DevicesUpdated(d) => self.devices = d.clone(),
             DaemonEvent::ConnectedPeersUpdated(c) => self.connected_peers = c.clone(),
+            DaemonEvent::PhoneStatusesUpdated(p) => self.phone_statuses = p.clone(),
             DaemonEvent::HistoryUpdated(h) => self.history = h.clone(),
             DaemonEvent::ConfigUpdated(c) => self.config = Some(c.clone()),
             DaemonEvent::SessionState(s) => self.session_state = s.clone(),
@@ -113,6 +115,7 @@ impl DaemonSnapshot {
             DaemonEvent::AccountUpdated(self.account.clone()),
             DaemonEvent::DevicesUpdated(self.devices.clone()),
             DaemonEvent::ConnectedPeersUpdated(self.connected_peers.clone()),
+            DaemonEvent::PhoneStatusesUpdated(self.phone_statuses.clone()),
             DaemonEvent::HistoryUpdated(self.history.clone()),
         ];
         if let Some(cfg) = &self.config {
@@ -533,5 +536,43 @@ mod tests {
         cancelled.cancelled = true;
         snap.apply(&DaemonEvent::TransferUpdated(Some(cancelled)));
         assert!(snap.transfer.is_none());
+    }
+
+    #[test]
+    fn phone_statuses_roundtrip_json_and_replay_in_snapshot() {
+        let key = (Ipv4Addr::new(192, 168, 1, 24), 51888);
+        let status = hyperdrop_core::PhoneStatus {
+            battery: Some(hyperdrop_core::Battery {
+                percent: 82,
+                charging: true,
+            }),
+            ringing: Some(false),
+        };
+        let ev = DaemonEvent::PhoneStatusesUpdated(vec![(key, status)]);
+        let json = serde_json::to_string(&ev).expect("serialize phone statuses");
+        let back: DaemonEvent = serde_json::from_str(&json).expect("deserialize phone statuses");
+
+        let mut snap = DaemonSnapshot::default();
+        snap.apply(&back);
+        assert_eq!(snap.phone_statuses, vec![(key, status)]);
+        assert!(snap.events().iter().any(|e| matches!(
+            e,
+            DaemonEvent::PhoneStatusesUpdated(items) if items.as_slice() == [(key, status)]
+        )));
+
+        let cmd = DaemonCommand::RingPhone {
+            peer_key: key,
+            enabled: true,
+        };
+        let cmd_json = serde_json::to_string(&cmd).expect("serialize ring command");
+        let cmd_back: DaemonCommand =
+            serde_json::from_str(&cmd_json).expect("deserialize ring command");
+        assert!(matches!(
+            cmd_back,
+            DaemonCommand::RingPhone {
+                peer_key,
+                enabled: true
+            } if peer_key == key
+        ));
     }
 }

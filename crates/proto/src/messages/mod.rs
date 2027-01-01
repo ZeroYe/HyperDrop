@@ -14,5 +14,6 @@ pub mod lyra;
 pub mod media;
 pub mod mirror;
 pub mod mishare;
+pub mod phone;
 pub mod sdk;
 pub mod upgrade;

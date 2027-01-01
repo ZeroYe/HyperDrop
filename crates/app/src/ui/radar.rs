@@ -112,6 +112,18 @@ pub fn render_nearby_header(
     let online = app.connected_peers.len();
     let show_mirror_btn =
         !app.is_send_window && app.account.is_some() && app.is_mirror_plugin_ready() && total > 0;
+    let radar_ring_target: Option<((std::net::Ipv4Addr, u16), bool)> = if !list_mode
+        && !app.is_send_window
+    {
+        app.connected_peers.iter().find_map(|&key| {
+            app.phone_statuses
+                .get(&key)
+                .and_then(|s| s.ringing)
+                .map(|ringing| (key, ringing))
+        })
+    } else {
+        None
+    };
 
     h_flex()
         .w_full()
@@ -148,6 +160,42 @@ pub fn render_nearby_header(
             h_flex()
                 .items_center()
                 .gap(px(6.0))
+                .when_some(radar_ring_target, |el, (ring_key, is_ringing)| {
+                    let ring_bg = if is_ringing { pal.amber_soft } else { pal.card_bg };
+                    let ring_border = if is_ringing { pal.amber_border } else { pal.border };
+                    let ring_fg = if is_ringing { pal.amber } else { pal.text_primary };
+                    let ring_icon = if is_ringing { AppIcon::BellRing } else { AppIcon::Bell };
+                    let next_enabled = !is_ringing;
+                    el.child(
+                        div()
+                            .id(gpui_kit::SharedString::from(format!(
+                                "{id_prefix}-quick-ring"
+                            )))
+                            .h(px(28.0))
+                            .px(px(9.0))
+                            .rounded(px(8.0))
+                            .bg(ring_bg)
+                            .border_1()
+                            .border_color(ring_border)
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .font_semibold()
+                            .text_color(ring_fg)
+                            .hover(move |s| s.bg(pal.card_hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_ring_phone(ring_key, next_enabled, cx);
+                            }))
+                            .child(
+                                theme::icon(ring_icon)
+                                    .size(px(12.0))
+                                    .text_color(ring_fg),
+                            )
+                            .child(if is_ringing { "停止响铃" } else { "响铃" }),
+                    )
+                })
                 .when(show_mirror_btn, |el| {
                     el.child(
                         div()
@@ -437,7 +485,9 @@ fn render_radar_card(
 
     // Orbiting Xiaomi device nodes.
     for (idx, (dev, (nx, ny))) in visible_devices.into_iter().zip(positions).enumerate() {
-        let connected = app.connected_peers.contains(&(dev.ip, dev.port));
+        let peer_key = (dev.ip, dev.port);
+        let connected = app.connected_peers.contains(&peer_key);
+        let phone_status = app.phone_statuses.get(&peer_key).copied();
         let transfer_info = peer_transfer_state(app.transfer.as_ref(), &dev);
         let status_caption = match transfer_info {
             Some((ratio, false, false, Some(bps))) if bps > 0 => {
@@ -447,10 +497,18 @@ fn render_radar_card(
             Some((_, true, false, _)) => "已完成".to_string(),
             Some((_, true, true, _)) => "失败".to_string(),
             _ if connected => {
-                if app.send_queue.is_empty() {
-                    "点击发送".to_string()
-                } else {
+                if !app.send_queue.is_empty() {
                     format!("发 {} 项", app.send_queue.len())
+                } else if phone_status.and_then(|s| s.ringing) == Some(true) {
+                    "正在响铃…".to_string()
+                } else if let Some(bat) = phone_status.and_then(|s| s.battery) {
+                    if bat.charging {
+                        format!("⚡ {}%", bat.percent)
+                    } else {
+                        format!("电量 {}%", bat.percent)
+                    }
+                } else {
+                    "点击发送".to_string()
                 }
             }
             _ => "等待连接".to_string(),
@@ -459,6 +517,14 @@ fn render_radar_card(
             Some((_, false, false, _)) => pal.accent,
             Some((_, true, false, _)) => pal.green_text,
             Some((_, true, true, _)) => pal.red,
+            _ if connected && phone_status.and_then(|s| s.ringing) == Some(true) => pal.amber,
+            _ if connected
+                && phone_status
+                    .and_then(|s| s.battery)
+                    .is_some_and(|b| !b.charging && b.percent <= 20) =>
+            {
+                pal.red
+            }
             _ if connected => pal.accent,
             _ => pal.text_muted,
         };
@@ -726,7 +792,11 @@ fn render_device_list_card(
 
     let total = app.devices.len();
     for (idx, dev) in app.devices.iter().enumerate() {
-        let connected = app.connected_peers.contains(&(dev.ip, dev.port));
+        let peer_key = (dev.ip, dev.port);
+        let connected = app.connected_peers.contains(&peer_key);
+        let phone_status = app.phone_statuses.get(&peer_key).copied();
+        let battery = phone_status.and_then(|s| s.battery);
+        let ringing = phone_status.and_then(|s| s.ringing);
         let transfer_info = peer_transfer_state(app.transfer.as_ref(), dev);
         let dev_send = dev.clone();
         let dev_drop = dev.clone();
@@ -736,6 +806,8 @@ fn render_device_list_card(
             && app.account.is_some()
             && app.is_mirror_plugin_ready()
             && (dev.device_type == 1 || dev.device_type == 2);
+        let can_ring = !app.is_send_window && connected && ringing.is_some();
+        let is_ringing = ringing == Some(true);
         let has_queue = !app.send_queue.is_empty();
 
         let send_label = match transfer_info {
@@ -834,7 +906,37 @@ fn render_device_list_card(
                                                 pal.amber
                                             })
                                             .child(if connected { "已连接" } else { "待连接" }),
-                                    ),
+                                    )
+                                    .when_some(battery.filter(|_| connected), |el, bat| {
+                                        let (bat_icon, bat_bg, bat_fg) = if bat.charging {
+                                            (AppIcon::BatteryCharging, pal.green_soft, pal.green_text)
+                                        } else if bat.percent <= 20 {
+                                            (AppIcon::BatteryLow, pal.red_soft, pal.red)
+                                        } else if bat.percent <= 60 {
+                                            (AppIcon::BatteryMedium, pal.card_subtle, pal.text_secondary)
+                                        } else {
+                                            (AppIcon::BatteryFull, pal.card_subtle, pal.text_secondary)
+                                        };
+                                        el.child(
+                                            h_flex()
+                                                .flex_shrink_0()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .bg(bat_bg)
+                                                .items_center()
+                                                .gap(px(3.0))
+                                                .text_size(px(10.0))
+                                                .font_semibold()
+                                                .text_color(bat_fg)
+                                                .child(
+                                                    theme::icon(bat_icon)
+                                                        .size(px(11.0))
+                                                        .text_color(bat_fg),
+                                                )
+                                                .child(format!("{}%", bat.percent)),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -883,6 +985,45 @@ fn render_device_list_card(
                                     cx.notify();
                                 }))
                                 .child("连接"),
+                        )
+                    })
+                    .when(can_ring, |el| {
+                        let ring_bg = if is_ringing { pal.amber_soft } else { pal.card_bg };
+                        let ring_border = if is_ringing { pal.amber_border } else { pal.border };
+                        let ring_fg = if is_ringing { pal.amber } else { pal.text_primary };
+                        let ring_icon = if is_ringing { AppIcon::BellRing } else { AppIcon::Bell };
+                        let next_enabled = !is_ringing;
+                        el.child(
+                            div()
+                                .id(gpui_kit::SharedString::from(format!(
+                                    "{id_prefix}-list-ring-{idx}"
+                                )))
+                                .flex_shrink_0()
+                                .h(px(28.0))
+                                .px(px(9.0))
+                                .rounded(px(8.0))
+                                .bg(ring_bg)
+                                .border_1()
+                                .border_color(ring_border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(4.0))
+                                .cursor_pointer()
+                                .whitespace_nowrap()
+                                .text_size(px(11.5))
+                                .font_semibold()
+                                .text_color(ring_fg)
+                                .hover(move |s| s.bg(pal.card_hover))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_ring_phone(peer_key, next_enabled, cx);
+                                }))
+                                .child(
+                                    theme::icon(ring_icon)
+                                        .size(px(12.0))
+                                        .text_color(ring_fg),
+                                )
+                                .child(if is_ringing { "停止响铃" } else { "响铃" }),
                         )
                     })
                     .when(can_mirror, |el| {

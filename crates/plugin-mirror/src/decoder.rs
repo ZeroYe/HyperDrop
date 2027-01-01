@@ -9,7 +9,7 @@
 //! - Uses AVX2 integer SIMD (16 BGRA pixels/iter) with clean scalar tail for arbitrary widths
 //!   (e.g. `1220x2656`), plus zero-copy `Vec<u8>` handoff and adaptive 2x2 anti-aliased box
 //!   downsampling when the phone stream is >2x larger than the physical viewport.
-use crate::ts_demux::TsVideoDemuxer;
+use crate::ts_demux::{AudioAccessUnit, TsVideoDemuxer};
 use anyhow::{Context, Result};
 use gpui_kit::RenderImage;
 use image::{Frame, RgbaImage};
@@ -51,13 +51,15 @@ impl VideoPipeline {
         })
     }
 
-    /// Feed raw MPEG-TS bytes into the demuxer, appending completed Access Units to `out_aus`.
-    /// Returns `true` if a TS Continuity Counter or TEI discontinuity was detected.
+    /// Feed raw MPEG-TS bytes into the demuxer, appending completed video Access Units to
+    /// `out_aus` and audio Access Units to `out_audio`.
+    /// Returns `true` if a video TS Continuity Counter or TEI discontinuity was detected.
     pub fn push_ts_chunk(
         &mut self,
         ts_bytes: &[u8],
         discontinuity: bool,
         out_aus: &mut Vec<Vec<u8>>,
+        out_audio: &mut Vec<AudioAccessUnit>,
     ) -> bool {
         if discontinuity {
             self.demuxer.reset_pes();
@@ -65,6 +67,9 @@ impl VideoPipeline {
         let res = self.demuxer.push(ts_bytes);
         if !res.access_units.is_empty() {
             out_aus.extend(res.access_units);
+        }
+        if !res.audio_units.is_empty() {
+            out_audio.extend(res.audio_units);
         }
         discontinuity || res.discontinuity
     }

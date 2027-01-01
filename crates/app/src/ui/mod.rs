@@ -145,6 +145,7 @@ pub struct HyperDropApp {
     pub(crate) session_status: String,
     pub(crate) devices: Vec<DeviceEndpoint>,
     pub(crate) connected_peers: Vec<(std::net::Ipv4Addr, u16)>,
+    pub(crate) phone_statuses: std::collections::BTreeMap<(std::net::Ipv4Addr, u16), hyperdrop_core::PhoneStatus>,
     pub(crate) history: Vec<TransferRecord>,
     pub(crate) recent_tab: RecentTab,
     pub(crate) history_filter: HistoryFilter,
@@ -452,6 +453,30 @@ impl HyperDropApp {
             crate::plugins::PluginCenterSnapshot::default()
         };
 
+        let mut initial_phone_statuses = std::collections::BTreeMap::new();
+        if preview_mode {
+            initial_phone_statuses.insert(
+                (std::net::Ipv4Addr::new(192, 168, 1, 24), 51888),
+                hyperdrop_core::PhoneStatus {
+                    battery: Some(hyperdrop_core::Battery {
+                        percent: 86,
+                        charging: true,
+                    }),
+                    ringing: Some(false),
+                },
+            );
+            initial_phone_statuses.insert(
+                (std::net::Ipv4Addr::new(192, 168, 1, 25), 51888),
+                hyperdrop_core::PhoneStatus {
+                    battery: Some(hyperdrop_core::Battery {
+                        percent: 64,
+                        charging: false,
+                    }),
+                    ringing: None,
+                },
+            );
+        }
+
         let mut app = Self {
             is_send_window,
             page: initial_page,
@@ -466,6 +491,7 @@ impl HyperDropApp {
             session_status,
             devices,
             connected_peers,
+            phone_statuses: initial_phone_statuses,
             history,
             recent_tab: RecentTab::Received,
             history_filter: HistoryFilter::All,
@@ -642,6 +668,9 @@ impl HyperDropApp {
             }
             DaemonEvent::DevicesUpdated(d) => self.devices = d,
             DaemonEvent::ConnectedPeersUpdated(peers) => self.connected_peers = peers,
+            DaemonEvent::PhoneStatusesUpdated(statuses) => {
+                self.phone_statuses = statuses.into_iter().collect();
+            }
             DaemonEvent::HistoryUpdated(records) => self.history = records,
             DaemonEvent::ConfigUpdated(cfg) => {
                 let appearance_changed = self.config.theme_mode != cfg.theme_mode
@@ -1450,6 +1479,28 @@ impl HyperDropApp {
             return;
         }
         self.send_cmd(DaemonCommand::LaunchMirror { peer, package });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_ring_phone(
+        &mut self,
+        peer_key: (std::net::Ipv4Addr, u16),
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preview_mode {
+            if let Some(st) = self.phone_statuses.get_mut(&peer_key) {
+                st.ringing = Some(enabled);
+            }
+            self.inline_notice = Some(if enabled {
+                "预览模式：已模拟让手机响铃寻机。".into()
+            } else {
+                "预览模式：已停止手机响铃。".into()
+            });
+            cx.notify();
+            return;
+        }
+        self.send_cmd(DaemonCommand::RingPhone { peer_key, enabled });
         cx.notify();
     }
 

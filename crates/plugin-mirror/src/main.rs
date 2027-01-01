@@ -1,5 +1,6 @@
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 //! HyperDrop Mirror (`hyperdrop-mirror`) — crash-isolated Xiaomi Mirror screen & app projection plugin.
+mod audio;
 mod decoder;
 mod ipc_client;
 mod ts_demux;

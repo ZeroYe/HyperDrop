@@ -24,4 +24,9 @@ Key adaptations in HyperDrop (Windows x64 Edition):
 - Used exclusively by the optional standalone `hyperdrop-mirror` extension plugin for pure software H.264 decoding.
 - License: BSD-2-Clause License
 
+## Symphonia (`symphonia` / `symphonia-codec-aac`)
+- Used exclusively by the optional standalone `hyperdrop-mirror` extension plugin for pure-Rust ADTS AAC-LC audio decoding.
+- Repository: https://github.com/pdeljanov/Symphonia
+- License: Mozilla Public License 2.0 (MPL-2.0)
+
 No proprietary Xiaomi binaries, DLLs, SDKs, or copyrighted brand assets are included in this repository or its release packages.

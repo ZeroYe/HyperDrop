@@ -283,9 +283,16 @@ impl Session {
         self.inner
             .peer_services
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(unique_name)
             .cloned()
+    }
+    pub fn has_peer_service(&self, unique_name: &str) -> bool {
+        self.inner
+            .peer_services
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(unique_name)
     }
     pub fn events(&self) -> broadcast::Receiver<SessionEvent> {
         self.inner.events.subscribe()

@@ -20,6 +20,8 @@ pub use identity::{
     ServiceRegion,
 };
 pub use transport::discovery;
-pub use features::{apps, clipboard, desktop, mishare};
+pub use features::{apps, clipboard, desktop, mishare, phone};
+pub use features::phone::{PhoneControl, PhoneStatus};
+pub use protocol::messages::phone::Battery;
 pub use proximity::{BleDevice, WifiCapabilities};
 pub use session::{ConnectOptions, LinkKind, Session};

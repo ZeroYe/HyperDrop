@@ -20,6 +20,8 @@ use std::{net::Ipv4Addr, sync::Arc};
 
 const MIRROR_WIN_W: f32 = 430.0;
 const MIRROR_WIN_H: f32 = 860.0;
+const CHROME_HEIGHT_PX: f32 = 86.0; // 40px titlebar + 46px toolbar
+const MIN_WINDOW_SIDE_PX: f32 = 340.0;
 const ANDROID_KEY_HOME: u32 = 3;
 const ANDROID_KEY_BACK: u32 = 4;
 const ANDROID_KEY_VOLUME_UP: u32 = 24;
@@ -116,6 +118,7 @@ struct MirrorApp {
     frame_size: (u32, u32),
     fps: u32,
     volume_bp: u32,
+    audio_muted: bool,
     mouse_down: bool,
     last_mouse_move: Option<std::time::Instant>,
     show_apps_drawer: bool,
@@ -182,6 +185,7 @@ impl MirrorApp {
                 frame_size: (1080, 2400),
                 fps: 60,
                 volume_bp: 6000,
+                audio_muted: false,
                 mouse_down: false,
                 last_mouse_move: None,
                 show_apps_drawer: false,
@@ -257,7 +261,8 @@ impl MirrorApp {
             current_frame: None,
             frame_size: (0, 0),
             fps: 0,
-            volume_bp: 5000,
+            volume_bp: 6000,
+            audio_muted: false,
             mouse_down: false,
             last_mouse_move: None,
             show_apps_drawer: false,
@@ -277,6 +282,7 @@ impl MirrorApp {
             next_frame = rt.take_latest_frame();
         }
 
+        let prev_dims = self.active_orientation_dims();
         let mut changed = false;
         for ev in drained {
             changed = true;
@@ -312,6 +318,7 @@ impl MirrorApp {
                 }
                 UiEvent::MirrorClosed { reason } => {
                     self.screen_config = None;
+                    self.frame_size = (0, 0);
                     self.status_text = format!("投屏已结束：{reason}");
                     if let Some(old) = self.current_frame.take() {
                         let _ = window.drop_image(old);
@@ -345,8 +352,46 @@ impl MirrorApp {
             changed = true;
         }
 
+        let next_dims = self.active_orientation_dims();
+        if let (Some(prev), Some(next)) = (prev_dims, next_dims)
+            && did_orientation_flip(prev, next)
+            && !window.is_maximized()
+        {
+            self.resize_for_orientation(next, window, cx);
+        }
+
         if changed {
             cx.notify();
+        }
+    }
+
+    fn active_orientation_dims(&self) -> Option<(u32, u32)> {
+        if self.frame_size.0 > 0 && self.frame_size.1 > 0 {
+            return Some(self.frame_size);
+        }
+        self.screen_config.as_ref().and_then(effective_screen_dims)
+    }
+
+    fn resize_for_orientation(
+        &self,
+        video_dims: (u32, u32),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let vp = window.viewport_size();
+        let display_size = window
+            .display(cx)
+            .map(|d| {
+                let b = d.bounds();
+                (f32::from(b.size.width), f32::from(b.size.height))
+            })
+            .unwrap_or((1920.0, 1080.0));
+        if let Some((rw, rh)) = compute_orientation_window_size(
+            (f32::from(vp.width), f32::from(vp.height)),
+            video_dims,
+            display_size,
+        ) {
+            window.resize(size(px(rw), px(rh)));
         }
     }
 
@@ -387,24 +432,16 @@ impl MirrorApp {
     }
 
     fn phone_canvas_size(&self) -> (u32, u32) {
-        if let Some(ref cfg) = self.screen_config {
-            let w = if cfg.real_width > 0 {
-                cfg.real_width
-            } else if cfg.width > 0 {
-                cfg.width
-            } else {
-                self.frame_size.0
-            };
-            let h = if cfg.real_height > 0 {
-                cfg.real_height
-            } else if cfg.height > 0 {
-                cfg.height
-            } else {
-                self.frame_size.1
-            };
-            if w > 0 && h > 0 {
-                return (w, h);
+        if let Some(ref cfg) = self.screen_config
+            && let Some((mut w, mut h)) = effective_screen_dims(cfg)
+        {
+            if self.frame_size.0 > 0
+                && self.frame_size.1 > 0
+                && (self.frame_size.0 > self.frame_size.1) != (w > h)
+            {
+                std::mem::swap(&mut w, &mut h);
             }
+            return (w, h);
         }
         if self.frame_size.0 > 0 && self.frame_size.1 > 0 {
             self.frame_size
@@ -426,9 +463,26 @@ impl MirrorApp {
         });
     }
 
+    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        self.audio_muted = !self.audio_muted;
+        if let Some(ref rt) = self.runtime {
+            rt.set_audio_muted(self.audio_muted);
+        }
+        cx.notify();
+    }
+
     fn adjust_volume(&mut self, delta: i32, cx: &mut Context<Self>) {
         let next = (self.volume_bp as i32 + delta).clamp(0, 10_000) as u32;
         self.volume_bp = next;
+        if delta > 0 && self.audio_muted {
+            self.audio_muted = false;
+            if let Some(ref rt) = self.runtime {
+                rt.set_audio_muted(false);
+            }
+        }
+        if let Some(ref rt) = self.runtime {
+            rt.set_audio_volume_bp(next);
+        }
         if self.screen_config.as_ref().is_some_and(|c| c.supports_volume) {
             self.send_action(MirrorAction::SetVolume(next));
         } else if delta > 0 {
@@ -693,21 +747,16 @@ impl Render for MirrorApp {
                 }
             }))
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _window, _cx| {
-                if let Some((x, y)) = this.map_window_point_to_phone(ev.position) {
-                    let dy = match ev.delta {
-                        ScrollDelta::Pixels(p) => f32::from(p.y),
-                        ScrollDelta::Lines(p) => p.y * 24.0,
-                    };
-                    if dy.abs() > 0.5 {
-                        let action = if dy > 0.0 { 6 } else { 7 }; // WheelForward / WheelBackward
-                        this.send_action(MirrorAction::Mouse {
-                            action,
-                            x,
-                            y,
-                            state: 0,
-                            scroll_delta: dy.abs().round().clamp(1.0, 120.0) as i32,
-                        });
-                    }
+                if let Some((x, y)) = this.map_window_point_to_phone(ev.position)
+                    && let Some((action, scroll_delta)) = wheel_input(ev.delta)
+                {
+                    this.send_action(MirrorAction::Mouse {
+                        action,
+                        x,
+                        y,
+                        state: 0,
+                        scroll_delta,
+                    });
                 }
             }))
             .child(
@@ -753,13 +802,41 @@ impl Render for MirrorApp {
                             div()
                                 .text_size(px(11.5))
                                 .text_color(rgb(0xCBD5E1))
-                                .child("独立隔离进程 · WFD RTSP + OpenH264 实时解码"),
+                                .child("独立隔离进程 · WFD RTSP + OpenH264 + WASAPI 实时音画"),
                         ),
                 )
             })
             .when(self.show_apps_drawer, |el| {
                 el.child(self.render_apps_drawer(pal, cx))
             });
+
+        let mute_btn = {
+            let muted = self.audio_muted;
+            let bg = if muted { pal.red_soft } else { pal.card_bg };
+            let fg = if muted { pal.red } else { pal.text_primary };
+            let border = if muted { pal.red } else { pal.border };
+            div()
+                .id("btn-mute")
+                .h(px(28.0))
+                .px(px(8.0))
+                .rounded(px(7.0))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .whitespace_nowrap()
+                .text_size(px(11.0))
+                .font_semibold()
+                .text_color(fg)
+                .hover(move |s| s.bg(pal.card_hover))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_mute(cx);
+                }))
+                .child(if muted { "已静音" } else { "静音" })
+        };
 
         let toolbar = h_flex()
             .flex_shrink_0()
@@ -790,6 +867,7 @@ impl Render for MirrorApp {
                 h_flex()
                     .items_center()
                     .gap(px(4.0))
+                    .child(mute_btn)
                     .child(tool_btn("btn-vol-down", "音量-", pal, cx.listener(|this, _, _, cx| {
                         this.adjust_volume(-800, cx);
                     })))
@@ -1084,6 +1162,76 @@ pub fn map_point_to_phone_canvas(
     Some((cx.clamp(0, phone_w as i32), cy.clamp(0, phone_h as i32)))
 }
 
+/// Map GPUI wheel deltas into Xiaomi Mirror MouseAction (`6=Forward, 7=Backward, 8=Left, 9=Right`)
+/// with strictly positive scroll distance (direction is encoded solely in the action code).
+fn wheel_input(delta: ScrollDelta) -> Option<(u32, i32)> {
+    let (dx, dy) = match delta {
+        ScrollDelta::Lines(p) => (p.x * 120.0, p.y * 120.0),
+        ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
+    };
+    let (distance, positive_action, negative_action) = if dy.abs() >= dx.abs() {
+        (dy, 6u32, 7u32) // WheelForward / WheelBackward
+    } else {
+        (dx, 9u32, 8u32) // WheelRight / WheelLeft
+    };
+    let action = if distance > 0.0 {
+        positive_action
+    } else {
+        negative_action
+    };
+    (distance.abs() > 0.5).then(|| (action, distance.abs().round().max(1.0) as i32))
+}
+
+/// Resolve the active display dimensions from `MirrorScreenInfo`, honoring `landscape`.
+fn effective_screen_dims(cfg: &MirrorScreenInfo) -> Option<(u32, u32)> {
+    let (mut w, mut h) = if cfg.real_width > 0 && cfg.real_height > 0 {
+        (cfg.real_width, cfg.real_height)
+    } else if cfg.width > 0 && cfg.height > 0 {
+        (cfg.width, cfg.height)
+    } else {
+        return None;
+    };
+    if cfg.landscape && w < h {
+        std::mem::swap(&mut w, &mut h);
+    }
+    Some((w, h))
+}
+
+fn did_orientation_flip(prev: (u32, u32), next: (u32, u32)) -> bool {
+    prev.0 > 0 && prev.1 > 0 && next.0 > 0 && next.1 > 0 && (prev.0 > prev.1) != (next.0 > next.1)
+}
+
+/// Compute a resized mirror window size when phone orientation flips (portrait <-> landscape),
+/// preserving canvas area while clamping comfortably within the active display bounds.
+fn compute_orientation_window_size(
+    cur_window: (f32, f32),
+    video_dims: (u32, u32),
+    display_size: (f32, f32),
+) -> Option<(f32, f32)> {
+    let (cur_w, cur_h) = cur_window;
+    let (vw, vh) = video_dims;
+    if vw == 0 || vh == 0 || cur_w <= 0.0 || cur_h <= CHROME_HEIGHT_PX {
+        return None;
+    }
+    let aspect = vw as f32 / vh as f32;
+    let min_canvas_h = (MIN_WINDOW_SIDE_PX - CHROME_HEIGHT_PX).max(160.0);
+    let cur_canvas_h = (cur_h - CHROME_HEIGHT_PX).max(min_canvas_h);
+    let max_w = (display_size.0 * 0.88).max(MIN_WINDOW_SIDE_PX);
+    let max_canvas_h = (display_size.1 * 0.85 - CHROME_HEIGHT_PX).max(min_canvas_h);
+    let min_w = MIN_WINDOW_SIDE_PX.max(min_canvas_h * aspect);
+    let max_fit_w = max_w.min(max_canvas_h * aspect).max(min_w);
+
+    let area = (cur_w * cur_canvas_h).max(min_w * min_canvas_h);
+    let target_w = (area * aspect).sqrt().clamp(min_w, max_fit_w);
+    let target_canvas_h = (target_w / aspect).max(min_canvas_h);
+    let rw = target_w.round();
+    let rh = (target_canvas_h + CHROME_HEIGHT_PX).round();
+    if (rw - cur_w).abs() <= 2.0 && (rh - cur_h).abs() <= 2.0 {
+        return None;
+    }
+    Some((rw, rh))
+}
+
 fn map_key_name_to_android(key: &str) -> Option<u32> {
     match key {
         "backspace" => Some(ANDROID_KEY_DEL),
@@ -1154,5 +1302,58 @@ mod tests {
         let bottom_right =
             map_point_to_phone_canvas(380.0, 800.0, 0.0, 0.0, 400.0, 800.0, 1080, 2400);
         assert_eq!(bottom_right, Some((1080, 2400)));
+    }
+
+    #[test]
+    fn wheel_input_supports_vertical_and_horizontal_with_positive_distances() {
+        assert_eq!(
+            wheel_input(ScrollDelta::Lines(point(0.0, 3.0))),
+            Some((6, 360))
+        );
+        assert_eq!(
+            wheel_input(ScrollDelta::Lines(point(0.0, -3.0))),
+            Some((7, 360))
+        );
+        assert_eq!(
+            wheel_input(ScrollDelta::Pixels(point(px(12.4), px(2.0)))),
+            Some((9, 12))
+        );
+        assert_eq!(
+            wheel_input(ScrollDelta::Pixels(point(px(-12.4), px(2.0)))),
+            Some((8, 12))
+        );
+        assert_eq!(wheel_input(ScrollDelta::Lines(point(0.0, 0.0))), None);
+    }
+
+    #[test]
+    fn orientation_flip_computes_landscape_and_portrait_window_sizes() {
+        let mut cfg = MirrorScreenInfo {
+            screen_id: 0,
+            session_id: 1,
+            width: 1220,
+            height: 2656,
+            real_width: 1220,
+            real_height: 2656,
+            landscape: false,
+            app_name: "主屏幕".into(),
+            supports_volume: true,
+            volume_value: 6000,
+        };
+        let portrait = effective_screen_dims(&cfg).unwrap();
+        assert_eq!(portrait, (1220, 2656));
+        cfg.landscape = true;
+        let landscape = effective_screen_dims(&cfg).unwrap();
+        assert_eq!(landscape, (2656, 1220));
+        assert!(did_orientation_flip(portrait, landscape));
+        assert!(!did_orientation_flip(portrait, portrait));
+
+        let (lw, lh) = compute_orientation_window_size((430.0, 860.0), landscape, (1920.0, 1080.0))
+            .expect("portrait -> landscape resize");
+        assert!(lw > lh, "landscape window must be wider than tall: {lw}x{lh}");
+        assert!(lw <= 1920.0 * 0.88 + 1.0);
+
+        let (pw, ph) = compute_orientation_window_size((lw, lh), portrait, (1920.0, 1080.0))
+            .expect("landscape -> portrait resize");
+        assert!(ph > pw, "portrait window must be taller than wide: {pw}x{ph}");
     }
 }

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ZeroYe/HyperDrop/releases/latest"><strong>下载最新 Release (v1.1.1)</strong></a> ·
+  <a href="https://github.com/ZeroYe/HyperDrop/releases/latest"><strong>下载最新 Release (v1.2.0)</strong></a> ·
   <a href="#核心特性">核心特性</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#架构与性能">架构与性能</a> ·
@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 1.1.1" src="https://img.shields.io/badge/Version-v1.1.1-2563EB">
+  <img alt="Version 1.2.0" src="https://img.shields.io/badge/Version-v1.2.0-2563EB">
   <img alt="Platform Windows x64" src="https://img.shields.io/badge/Platform-Windows%20x64-0078D4">
   <img alt="UI GPUI" src="https://img.shields.io/badge/UI-GPUI%20%2B%20gpui--kit-0F766E">
   <img alt="Peak Speed 60+ MB/s" src="https://img.shields.io/badge/Speed-60%2B%20MB%2Fs-F59E0B">
@@ -38,12 +38,13 @@
   - 传输等待对端确认或传输过程中，主窗口与独立发送窗口均提供 **「取消发送 / 取消接收」** 按钮，一键中止并保留待发文件队列。
 - **扩展插件管理中心 & 独立妙享桌面投屏插件（`hyperdrop-mirror`）**：
   - 内置 **「扩展插件」** 页面按需下载安装独立扩展模块（SHA-256 严格校验、免 API 限流直链、支持离线导入本地 ZIP），主程序保持轻量；
-  - 独立进程运行的 `hyperdrop-mirror` 插件通过本地挑战-响应认证 IPC 复用主程序会话，内置纯 Rust WFD RTSP/RTP + MPEG-2 TS 解复用 + OpenH264 实时解码，支持手机主屏镜像、最近应用独立小窗与键鼠反控，插件异常退出绝不影响主程序文件传输与剪贴板同步。
+  - 独立进程运行的 `hyperdrop-mirror` 插件通过本地挑战-响应认证 IPC 复用主程序会话，内置纯 Rust WFD RTSP/RTP + MPEG-2 TS 音视频解复用 + OpenH264 实时解码 + `symphonia` AAC-LC / WFD LPCM Windows WASAPI 音频播放，支持手机主屏镜像、最近应用独立小窗、横竖屏自动缩放窗口、静音切换及键鼠/横向滚轮反控，插件异常退出绝不影响主程序文件传输与剪贴板同步。
 - **双向高速文件互传（实测 `60+ MB/s`）**：
   - 原生调用 Windows `wlanapi.dll` + ACM 事件回调快速接入小米手机 / 平板 5 GHz Wi-Fi Direct 热点（`DIRECT-...`），支持有线电脑 15 秒热点热复用（全程不断有线网）；
   - 8 通道并发 MiExpress TCP + `AES-128-GCM` 硬件加速 + 4 MiB 套接字缓冲。
-- **多设备同时在线 & 跨设备剪贴板同步**：
+- **多设备同时在线、设备电量 / 远程响铃找手机 & 跨设备剪贴板同步**：
   - 后台 `--daemon` 守护进程维护多设备并行 Lyra 会话池，手机与平板可同时在线、互不顶号；
+  - 实时展示已连接小米设备的 **电量与充电状态**，并支持一键 **「响铃 / 停止响铃」** 远程查找手机；
   - 集中式剪贴板同步支持文本与图片双向同步及多端中继，配合高 DPI 原生悬浮窗预览；
   - 系统托盘左键直达主页雷达、右键菜单控制开关，右键「退出 HyperDrop」可同步关闭所有前台窗口并清理后台会话。
 - **开箱即用的网络与云端排障能力**：
@@ -61,7 +62,7 @@
 
 ### 1. 下载运行（Windows 10 / 11 x64）
 
-前往 [**GitHub Releases**](https://github.com/ZeroYe/HyperDrop/releases/latest) 下载 `HyperDrop-v1.1.1-win64.zip`（或单文件 `hyperdrop.exe`），解压到固定目录后双击运行 `hyperdrop.exe`：
+前往 [**GitHub Releases**](https://github.com/ZeroYe/HyperDrop/releases/latest) 下载 `HyperDrop-v1.2.0-win64.zip`（或单文件 `hyperdrop.exe`），解压到固定目录后双击运行 `hyperdrop.exe`：
 
 1. **放行防火墙（推荐首次点击一次）**：打开左侧 **「诊断与日志」** 或 **「传输与剪贴板」** → 点击 **「一键放行防火墙（自动提权）」** → 在系统 UAC 弹窗点击「是」。
 2. **扫码登录**：打开左侧 **「小米账号」** → 使用同一小米账号的手机或平板扫码登录。
@@ -81,7 +82,7 @@ cargo build --release --target x86_64-pc-windows-msvc
 可选使用打包脚本生成便携发布压缩包、独立插件包与校验文件：
 
 ```powershell
-pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Version 1.1.1
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Version 1.2.0
 ```
 
 ---
