@@ -1,7 +1,7 @@
 //! Authenticated loopback IPC client bridging `hyperdrop-mirror` with the HyperDrop daemon host
 //! and driving the WFD RTSP/RTP + OpenH264 decoding pipeline in background tasks.
 use crate::{
-    audio::MirrorAudioPipeline,
+    audio::{DEFAULT_MIRROR_VOLUME_BP, MirrorAudioPipeline, resolved_config_volume},
     decoder::{DecodedFrame, VideoPipeline},
     ts_demux::AudioAccessUnit,
     wfd::{TsChunk, WfdControl, run_wfd_stream},
@@ -16,7 +16,7 @@ use std::{
     net::Ipv4Addr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     time::{Duration, Instant},
@@ -90,6 +90,8 @@ pub struct MirrorRuntimeHandle {
     target_max_dim: Arc<AtomicU32>,
     audio_volume_bp: Arc<AtomicU32>,
     audio_muted: Arc<AtomicBool>,
+    audio_frames_decoded: Arc<AtomicU64>,
+    audio_error: Arc<Mutex<Option<String>>>,
 }
 
 impl MirrorRuntimeHandle {
@@ -112,6 +114,17 @@ impl MirrorRuntimeHandle {
 
     pub fn set_audio_muted(&self, muted: bool) {
         self.audio_muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn audio_active(&self) -> bool {
+        self.audio_frames_decoded.load(Ordering::Relaxed) > 0
+    }
+
+    pub fn audio_error(&self) -> Option<String> {
+        self.audio_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn send(&self, action: MirrorAction) {
@@ -160,10 +173,14 @@ pub fn spawn_mirror_runtime(
     let latest_frame_bg = latest_frame.clone();
     let target_max_dim = Arc::new(AtomicU32::new(1200));
     let target_max_dim_bg = target_max_dim.clone();
-    let audio_volume_bp = Arc::new(AtomicU32::new(6_000));
+    let audio_volume_bp = Arc::new(AtomicU32::new(DEFAULT_MIRROR_VOLUME_BP));
     let audio_volume_bg = audio_volume_bp.clone();
     let audio_muted = Arc::new(AtomicBool::new(false));
     let audio_muted_bg = audio_muted.clone();
+    let audio_frames_decoded = Arc::new(AtomicU64::new(0));
+    let audio_frames_bg = audio_frames_decoded.clone();
+    let audio_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let audio_error_bg = audio_error.clone();
 
     let emit = {
         let tx = event_tx.clone();
@@ -338,12 +355,15 @@ pub fn spawn_mirror_runtime(
                                     peer_ip,
                                     rtsp_port,
                                 } => {
-                                    if config.volume_value >= 0 {
-                                        audio_volume_bg.store(
-                                            (config.volume_value as u32).min(10_000),
-                                            Ordering::Relaxed,
-                                        );
+                                    if let Some(vol) = resolved_config_volume(
+                                        config.supports_volume,
+                                        config.volume_value,
+                                    ) {
+                                        audio_volume_bg.store(vol, Ordering::Relaxed);
                                     }
+                                    audio_frames_bg.store(0, Ordering::Relaxed);
+                                    *audio_error_bg.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        None;
                                     if let Some(ctrl) = active_wfd.take() {
                                         ctrl.stop();
                                     }
@@ -359,6 +379,8 @@ pub fn spawn_mirror_runtime(
                                         target_max_dim_bg.clone(),
                                         audio_volume_bg.clone(),
                                         audio_muted_bg.clone(),
+                                        audio_frames_bg.clone(),
+                                        audio_error_bg.clone(),
                                         event_tx.clone(),
                                         wake.clone(),
                                     );
@@ -368,11 +390,11 @@ pub fn spawn_mirror_runtime(
                                     });
                                 }
                                 PluginHostMsg::MirrorConfigChanged { config, .. } => {
-                                    if config.volume_value >= 0 {
-                                        audio_volume_bg.store(
-                                            (config.volume_value as u32).min(10_000),
-                                            Ordering::Relaxed,
-                                        );
+                                    if let Some(vol) = resolved_config_volume(
+                                        config.supports_volume,
+                                        config.volume_value,
+                                    ) {
+                                        audio_volume_bg.store(vol, Ordering::Relaxed);
                                     }
                                     emit(UiEvent::MirrorConfigChanged { config });
                                 }
@@ -419,6 +441,8 @@ pub fn spawn_mirror_runtime(
         target_max_dim,
         audio_volume_bp,
         audio_muted,
+        audio_frames_decoded,
+        audio_error,
     }
 }
 
@@ -432,6 +456,8 @@ fn spawn_wfd_and_decoder(
     target_max_dim: Arc<AtomicU32>,
     audio_volume_bp: Arc<AtomicU32>,
     audio_muted: Arc<AtomicBool>,
+    audio_frames_decoded: Arc<AtomicU64>,
+    audio_error: Arc<Mutex<Option<String>>>,
     event_tx: mpsc::Sender<UiEvent>,
     wake: WakeSignal,
 ) {
@@ -461,7 +487,12 @@ fn spawn_wfd_and_decoder(
                     return;
                 }
             };
-            let mut audio_pipeline = MirrorAudioPipeline::new(audio_volume_bp, audio_muted);
+            let mut audio_pipeline = MirrorAudioPipeline::new(
+                audio_volume_bp,
+                audio_muted,
+                audio_frames_decoded,
+                audio_error,
+            );
             let mut fps_window_start = Instant::now();
             let mut fps_frames = 0u32;
             let mut current_fps = 0u32;
@@ -523,7 +554,7 @@ fn spawn_wfd_and_decoder(
                 pending_aus.clear();
                 pending_audio.clear();
                 if chunk.discontinuity {
-                    audio_pipeline.reset();
+                    audio_pipeline.reset_stream_sync();
                 }
                 let mut had_discontinuity = pipeline.push_ts_chunk(
                     &chunk.data,
@@ -538,7 +569,7 @@ fn spawn_wfd_and_decoder(
                     match ts_rx.try_recv() {
                         Ok(next) => {
                             if next.discontinuity {
-                                audio_pipeline.reset();
+                                audio_pipeline.reset_stream_sync();
                             }
                             if pipeline.push_ts_chunk(
                                 &next.data,

@@ -39,13 +39,36 @@ struct Cli {
     preview: bool,
 }
 
-fn main() -> Result<()> {
+fn init_logging() {
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+
+    #[cfg(target_os = "windows")]
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let log_dir = std::path::PathBuf::from(local_app_data)
+            .join("zeroye")
+            .join("hyperdrop")
+            .join("data")
+            .join("logs");
+        if std::fs::create_dir_all(&log_dir).is_ok() {
+            if let Ok(file) = std::fs::File::create(log_dir.join("mirror.log")) {
+                let _ = tracing_subscriber::fmt()
+                    .with_env_filter(env_filter)
+                    .with_ansi(false)
+                    .with_writer(std::sync::Mutex::new(file))
+                    .try_init();
+                return;
+            }
+        }
+    }
+
     let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
+        .with_env_filter(env_filter)
         .try_init();
+}
+
+fn main() -> Result<()> {
+    init_logging();
 
     let cli = Cli::parse();
     ui::run_mirror_window(ui::LaunchConfig {

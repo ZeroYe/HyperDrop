@@ -28,6 +28,7 @@ icon_assets!(
         Camera,
         Cast,
         Check,
+        ChevronLeft,
         ChevronRight,
         CircleAlert,
         CircleCheck,
@@ -42,6 +43,7 @@ icon_assets!(
         Folder,
         FolderOpen,
         House,
+        Image,
         Info,
         Laptop,
         List,
@@ -104,7 +106,21 @@ pub fn icon(name: AppIcon) -> gpui_kit::component::Icon {
     gpui_kit::component::Icon::empty().path(name.path())
 }
 
-/// Fluent surface & accent token set inspired by NekoDrop's GPUI desktop client.
+// ── Shared layout & typography design tokens (inspired by oplus-connect-gui) ──
+pub const SIDEBAR_WIDTH_EXPANDED_PX: f32 = 178.0;
+pub const SIDEBAR_WIDTH_COMPACT_PX: f32 = 56.0;
+pub const SIDEBAR_ITEM_HEIGHT_PX: f32 = 36.0;
+pub const FONT_XS: f32 = 11.0;
+pub const FONT_CAPTION: f32 = 12.0;
+pub const FONT_BODY: f32 = 13.0;
+#[allow(dead_code)]
+pub const FONT_TITLE: f32 = 15.0;
+#[allow(dead_code)]
+pub const RADIUS_CONTROL: f32 = 7.0;
+pub const RADIUS_CARD_SM: f32 = 10.0;
+
+/// Native desktop surface & semantic token set combining HyperDrop's customizable accents/radius
+/// with oplus-connect-gui's crisp neutral canvas + floating card depth.
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub is_dark: bool,
@@ -114,6 +130,15 @@ pub struct Palette {
     pub card_bg: Hsla,
     pub card_hover: Hsla,
     pub card_subtle: Hsla,
+    pub subtle_btn_bg: Hsla,
+    pub subtle_btn_hover: Hsla,
+    pub selection_bg: Hsla,
+    #[allow(dead_code)]
+    pub drop_tint: Hsla,
+    #[allow(dead_code)]
+    pub drop_soft: Hsla,
+    #[allow(dead_code)]
+    pub drop_border: Hsla,
     pub border: Hsla,
     pub divider: Hsla,
     pub radar_ring: Hsla,
@@ -152,9 +177,9 @@ impl Palette {
             accent.opacity(0.11)
         };
         let accent_border = if is_dark {
-            accent.opacity(0.42)
+            accent.opacity(0.45)
         } else {
-            accent.opacity(0.32)
+            accent.opacity(0.35)
         };
         let accent_fg: Hsla = if is_dark && matches!(accent_kind, AccentColor::Graphite) {
             rgb(0x0F172A).into()
@@ -166,58 +191,70 @@ impl Palette {
             Self {
                 is_dark: true,
                 radius,
-                canvas_bg: rgb(0x111622).into(),
-                sidebar_bg: rgb(0x0D121C).into(),
-                card_bg: rgb(0x182030).into(),
-                card_hover: rgb(0x202A3E).into(),
-                card_subtle: rgb(0x141B29).into(),
-                border: rgb(0x263246).into(),
-                divider: rgb(0x1F2A3C).into(),
-                radar_ring: Hsla::from(rgb(0x64748B)).opacity(0.28),
-                text_primary: rgb(0xF3F6FA).into(),
-                text_secondary: rgb(0xB8C3D4).into(),
-                text_muted: rgb(0x7E8DA3).into(),
+                canvas_bg: rgb(0x131417).into(),
+                sidebar_bg: rgb(0x1A1B1F).into(),
+                card_bg: rgb(0x1F2127).into(),
+                card_hover: rgb(0x272A32).into(),
+                card_subtle: rgb(0x191B20).into(),
+                subtle_btn_bg: Hsla::from(rgb(0xFFFFFF)).opacity(0.07),
+                subtle_btn_hover: Hsla::from(rgb(0xFFFFFF)).opacity(0.12),
+                selection_bg: accent.opacity(0.13),
+                drop_tint: rgb(0xFF8A3D).into(),
+                drop_soft: Hsla::from(rgb(0xFF6900)).opacity(0.16),
+                drop_border: Hsla::from(rgb(0xFF8A3D)).opacity(0.55),
+                border: Hsla::from(rgb(0xFFFFFF)).opacity(0.09),
+                divider: Hsla::from(rgb(0xFFFFFF)).opacity(0.07),
+                radar_ring: Hsla::from(rgb(0x94A3B8)).opacity(0.24),
+                text_primary: rgb(0xF6F6F7).into(),
+                text_secondary: rgb(0xA6A7B0).into(),
+                text_muted: rgb(0x767782).into(),
                 accent,
                 accent_hover,
                 accent_soft,
                 accent_border,
                 accent_fg,
-                green: rgb(0x22C55E).into(),
-                green_soft: Hsla::from(rgb(0x15803D)).opacity(0.22),
+                green: rgb(0x33D17A).into(),
+                green_soft: Hsla::from(rgb(0x22C55E)).opacity(0.18),
                 green_border: Hsla::from(rgb(0x4ADE80)).opacity(0.32),
-                green_text: rgb(0x86EFAC).into(),
-                amber: rgb(0xFBBF24).into(),
-                amber_soft: Hsla::from(rgb(0xB45309)).opacity(0.22),
+                green_text: rgb(0x6EE7B7).into(),
+                amber: rgb(0xFFB340).into(),
+                amber_soft: Hsla::from(rgb(0xF59E0B)).opacity(0.18),
                 amber_border: Hsla::from(rgb(0xFCD34D)).opacity(0.32),
                 red: rgb(0xF87171).into(),
-                red_soft: Hsla::from(rgb(0xB91C1C)).opacity(0.22),
-                red_border: Hsla::from(rgb(0xFCA5A5)).opacity(0.32),
+                red_soft: Hsla::from(rgb(0xEF4444)).opacity(0.18),
+                red_border: Hsla::from(rgb(0xFCA5A5)).opacity(0.36),
             }
         } else {
             Self {
                 is_dark: false,
                 radius,
-                canvas_bg: rgb(0xF3F5F9).into(),
-                sidebar_bg: rgb(0xECEFF5).into(),
-                card_bg: rgb(0xFDFDFE).into(),
-                card_hover: rgb(0xF5F7FA).into(),
-                card_subtle: rgb(0xF1F4F8).into(),
-                border: rgb(0xE0E4EA).into(),
-                divider: rgb(0xE8ECF2).into(),
-                radar_ring: Hsla::from(rgb(0x94A3B8)).opacity(0.34),
-                text_primary: rgb(0x111827).into(),
-                text_secondary: rgb(0x4B5563).into(),
-                text_muted: rgb(0x7C8594).into(),
+                canvas_bg: rgb(0xF4F5F7).into(),
+                sidebar_bg: rgb(0xFFFFFF).into(),
+                card_bg: rgb(0xFFFFFF).into(),
+                card_hover: rgb(0xF5F6F8).into(),
+                card_subtle: rgb(0xF2F3F5).into(),
+                subtle_btn_bg: Hsla::from(rgb(0x000000)).opacity(0.045),
+                subtle_btn_hover: Hsla::from(rgb(0x000000)).opacity(0.08),
+                selection_bg: accent.opacity(0.075),
+                drop_tint: rgb(0xEA580C).into(),
+                drop_soft: rgb(0xFFF7ED).into(),
+                drop_border: rgb(0xFDBA74).into(),
+                border: rgb(0xE5E7EB).into(),
+                divider: rgb(0xECEEF2).into(),
+                radar_ring: Hsla::from(rgb(0x94A3B8)).opacity(0.32),
+                text_primary: rgb(0x1D1E20).into(),
+                text_secondary: rgb(0x5E5E66).into(),
+                text_muted: rgb(0x8A8A94).into(),
                 accent,
                 accent_hover,
                 accent_soft,
                 accent_border,
                 accent_fg,
-                green: rgb(0x16A34A).into(),
-                green_soft: rgb(0xE6F6EC).into(),
-                green_border: rgb(0xBBE6CC).into(),
-                green_text: rgb(0x15803D).into(),
-                amber: rgb(0xB45309).into(),
+                green: rgb(0x1C8B54).into(),
+                green_soft: rgb(0xE7F6EE).into(),
+                green_border: rgb(0xBCE4CE).into(),
+                green_text: rgb(0x166534).into(),
+                amber: rgb(0xD97706).into(),
                 amber_soft: rgb(0xFEF3C7).into(),
                 amber_border: rgb(0xFDE68A).into(),
                 red: rgb(0xDC2626).into(),

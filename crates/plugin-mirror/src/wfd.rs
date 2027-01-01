@@ -566,6 +566,15 @@ pub async fn run_wfd_stream(
                             .lines()
                             .filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim(), v.trim())))
                             .collect();
+                        if let Some(audio_fmt) = values
+                            .get("wfd_audio_codecs")
+                            .or_else(|| values.get("wfd_audio_codecs_v2"))
+                        {
+                            tracing::info!("[wfd] peer selected audio format: {audio_fmt}");
+                        }
+                        if let Some(video_fmt) = values.get("wfd_video_formats") {
+                            tracing::info!("[wfd] peer selected video format: {video_fmt}");
+                        }
                         if let Some(value) = values.get("wfd_presentation_URL")
                             && let Some(first) = value.split_whitespace().next()
                         {

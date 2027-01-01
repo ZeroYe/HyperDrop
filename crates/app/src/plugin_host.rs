@@ -744,6 +744,10 @@ async fn handle_start_mirror(
     let remote_ip = screen.peer_ip();
     let rtsp_port = cfg.port;
 
+    if let Err(err) = screen.sync_audio_focus().await {
+        tracing::debug!("[mirror] sync_audio_focus failed (continuing): {err:#}");
+    }
+
     let mut events_rx = screen.subscribe();
     let out_ev = out_tx.clone();
     let mirrors_ev = active_mirrors.clone();
@@ -776,7 +780,15 @@ async fn handle_start_mirror(
                         })
                         .await;
                 }
-                Ok(ScreenEvent::AudioFocusChanged(_)) => {}
+                Ok(ScreenEvent::AudioFocusChanged(focus)) => {
+                    tracing::info!(
+                        "[mirror] audio focus changed: screen={} ch={} muted={} pkg={:?}",
+                        focus.screen_id,
+                        focus.channel_type,
+                        focus.muted,
+                        focus.package_name
+                    );
+                }
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => break,
             }

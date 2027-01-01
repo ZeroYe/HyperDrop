@@ -2,6 +2,7 @@
 //! Renders live OpenH264-decoded BGRA frames at zero VRAM leak (`window.drop_image`),
 //! maps pointer & keyboard inputs to phone canvas coordinates, and provides phone controls.
 use crate::{
+    audio::{DEFAULT_MIRROR_VOLUME_BP, resolved_config_volume},
     decoder::{DecodedFrame, build_preview_phone_frame},
     ipc_client::{MirrorAction, MirrorRuntimeHandle, UiEvent, WakeSignal, spawn_mirror_runtime},
 };
@@ -103,8 +104,75 @@ impl MirrorPalette {
     }
 }
 
+const TOOLBAR_BUTTON_COUNT: usize = 8;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MirrorFocusState {
+    toolbar_focused: bool,
+    toolbar_index: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MirrorKeyDirective {
+    ForwardToPhone,
+    FocusToolbar,
+    FocusVideo,
+    ActivateToolbar(usize),
+    ConsumeOnly,
+}
+
+/// Keyboard focus router separating phone passthrough from local toolbar navigation
+/// (modeled on oplus-connect-gui's `cast_window.rs` F6/Esc focus isolation).
+fn resolve_mirror_key(
+    state: &mut MirrorFocusState,
+    key: &str,
+    shift: bool,
+    is_held: bool,
+) -> MirrorKeyDirective {
+    if key == "f6" {
+        if is_held {
+            return MirrorKeyDirective::ConsumeOnly;
+        }
+        if state.toolbar_focused {
+            state.toolbar_focused = false;
+            return MirrorKeyDirective::FocusVideo;
+        }
+        state.toolbar_focused = true;
+        return MirrorKeyDirective::FocusToolbar;
+    }
+
+    if state.toolbar_focused {
+        return match key {
+            "escape" => {
+                state.toolbar_focused = false;
+                MirrorKeyDirective::FocusVideo
+            }
+            "tab" if shift => {
+                state.toolbar_index =
+                    (state.toolbar_index + TOOLBAR_BUTTON_COUNT - 1) % TOOLBAR_BUTTON_COUNT;
+                MirrorKeyDirective::ConsumeOnly
+            }
+            "tab" | "right" => {
+                state.toolbar_index = (state.toolbar_index + 1) % TOOLBAR_BUTTON_COUNT;
+                MirrorKeyDirective::ConsumeOnly
+            }
+            "left" => {
+                state.toolbar_index =
+                    (state.toolbar_index + TOOLBAR_BUTTON_COUNT - 1) % TOOLBAR_BUTTON_COUNT;
+                MirrorKeyDirective::ConsumeOnly
+            }
+            "enter" | "space" => MirrorKeyDirective::ActivateToolbar(state.toolbar_index),
+            _ => MirrorKeyDirective::ConsumeOnly,
+        };
+    }
+
+    MirrorKeyDirective::ForwardToPhone
+}
+
 struct MirrorApp {
     focus_handle: FocusHandle,
+    toolbar_focus_handle: FocusHandle,
+    focus_state: MirrorFocusState,
     preview_mode: bool,
     is_dark: bool,
     accent_rgb: u32,
@@ -136,12 +204,16 @@ impl Focusable for MirrorApp {
 impl MirrorApp {
     fn new(cfg: LaunchConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
+        let toolbar_focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
         let stage_bounds = Arc::new(std::sync::Mutex::new(Bounds::default()));
 
         if cfg.preview {
             let preview_img = build_preview_phone_frame(540, 1200);
             return Self {
                 focus_handle,
+                toolbar_focus_handle,
+                focus_state: MirrorFocusState::default(),
                 preview_mode: true,
                 is_dark: false,
                 accent_rgb: 0x0F766E,
@@ -184,7 +256,7 @@ impl MirrorApp {
                 current_frame: Some(preview_img),
                 frame_size: (1080, 2400),
                 fps: 60,
-                volume_bp: 6000,
+                volume_bp: DEFAULT_MIRROR_VOLUME_BP,
                 audio_muted: false,
                 mouse_down: false,
                 last_mouse_move: None,
@@ -249,6 +321,8 @@ impl MirrorApp {
 
         Self {
             focus_handle,
+            toolbar_focus_handle,
+            focus_state: MirrorFocusState::default(),
             preview_mode: false,
             is_dark: false,
             accent_rgb: 0x0F766E,
@@ -261,7 +335,7 @@ impl MirrorApp {
             current_frame: None,
             frame_size: (0, 0),
             fps: 0,
-            volume_bp: 6000,
+            volume_bp: DEFAULT_MIRROR_VOLUME_BP,
             audio_muted: false,
             mouse_down: false,
             last_mouse_move: None,
@@ -304,15 +378,19 @@ impl MirrorApp {
                 }
                 UiEvent::MirrorReady { peer_name, config } => {
                     self.error_text = None;
-                    if config.volume_value >= 0 {
-                        self.volume_bp = (config.volume_value as u32).min(10_000);
+                    if let Some(vol) =
+                        resolved_config_volume(config.supports_volume, config.volume_value)
+                    {
+                        self.volume_bp = vol;
                     }
                     self.status_text = format!("正在接收 {peer_name} 画面…");
                     self.screen_config = Some(config);
                 }
                 UiEvent::MirrorConfigChanged { config } => {
-                    if config.volume_value >= 0 {
-                        self.volume_bp = (config.volume_value as u32).min(10_000);
+                    if let Some(vol) =
+                        resolved_config_volume(config.supports_volume, config.volume_value)
+                    {
+                        self.volume_bp = vol;
                     }
                     self.screen_config = Some(config);
                 }
@@ -464,7 +542,17 @@ impl MirrorApp {
     }
 
     fn toggle_mute(&mut self, cx: &mut Context<Self>) {
-        self.audio_muted = !self.audio_muted;
+        if self.audio_muted || self.volume_bp == 0 {
+            self.audio_muted = false;
+            if self.volume_bp == 0 {
+                self.volume_bp = DEFAULT_MIRROR_VOLUME_BP;
+                if let Some(ref rt) = self.runtime {
+                    rt.set_audio_volume_bp(self.volume_bp);
+                }
+            }
+        } else {
+            self.audio_muted = true;
+        }
         if let Some(ref rt) = self.runtime {
             rt.set_audio_muted(self.audio_muted);
         }
@@ -493,11 +581,85 @@ impl MirrorApp {
         cx.notify();
     }
 
-    fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+    fn focus_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_state.toolbar_focused = false;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn focus_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mouse_down = false;
+        self.focus_state.toolbar_focused = true;
+        self.toolbar_focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_apps_drawer(&mut self, cx: &mut Context<Self>) {
+        self.show_apps_drawer = !self.show_apps_drawer;
+        if self.show_apps_drawer
+            && !self.preview_mode
+            && let Some((ip, port, _)) = self.active_peer
+        {
+            self.send_action(MirrorAction::ListRecentApps {
+                peer_ip: ip,
+                peer_port: port,
+            });
+        }
+        cx.notify();
+    }
+
+    fn activate_toolbar_button(&mut self, idx: usize, cx: &mut Context<Self>) {
+        match idx {
+            0 => self.tap_android_key(ANDROID_KEY_BACK),
+            1 => self.tap_android_key(ANDROID_KEY_HOME),
+            2 => self.tap_android_key(ANDROID_KEY_APP_SWITCH),
+            3 => self.toggle_mute(cx),
+            4 => self.adjust_volume(-800, cx),
+            5 => self.adjust_volume(800, cx),
+            6 => self.toggle_apps_drawer(cx),
+            7 => self.send_action(MirrorAction::RequestKeyframe),
+            _ => {}
+        }
+    }
+
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+        match resolve_mirror_key(
+            &mut self.focus_state,
+            key,
+            ev.keystroke.modifiers.shift,
+            ev.is_held,
+        ) {
+            MirrorKeyDirective::FocusToolbar => {
+                self.focus_toolbar(window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+            MirrorKeyDirective::FocusVideo => {
+                self.focus_video(window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+            MirrorKeyDirective::ActivateToolbar(idx) => {
+                self.activate_toolbar_button(idx, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+            MirrorKeyDirective::ConsumeOnly => {
+                cx.notify();
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+            MirrorKeyDirective::ForwardToPhone => {}
+        }
+
         if self.screen_config.is_none() || self.preview_mode {
             return;
         }
-        let key = ev.keystroke.key.as_str();
         if let Some(code) = map_key_name_to_android(key) {
             self.send_action(MirrorAction::Key {
                 code,
@@ -518,10 +680,14 @@ impl MirrorApp {
     }
 
     fn handle_key_up(&mut self, ev: &KeyUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+        if self.focus_state.toolbar_focused || key == "f6" {
+            return;
+        }
         if self.screen_config.is_none() || self.preview_mode {
             return;
         }
-        if let Some(code) = map_key_name_to_android(ev.keystroke.key.as_str()) {
+        if let Some(code) = map_key_name_to_android(key) {
             self.send_action(MirrorAction::Key {
                 code,
                 down: false,
@@ -549,6 +715,8 @@ impl Render for MirrorApp {
             rt.set_target_max_dim(phys_max);
         }
         let pal = MirrorPalette::build(self.is_dark, self.accent_rgb);
+        let toolbar_focused = self.focus_state.toolbar_focused;
+        let focused_btn = toolbar_focused.then_some(self.focus_state.toolbar_index);
         let peer_title = self
             .active_peer
             .as_ref()
@@ -608,6 +776,36 @@ impl Render for MirrorApp {
                             .font_semibold()
                             .text_color(pal.text_primary)
                             .child(peer_title.to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(7.0))
+                            .py(px(1.5))
+                            .rounded_full()
+                            .bg(if toolbar_focused {
+                                pal.accent_soft
+                            } else {
+                                pal.card_bg
+                            })
+                            .border_1()
+                            .border_color(if toolbar_focused {
+                                pal.accent
+                            } else {
+                                pal.border
+                            })
+                            .text_size(px(10.0))
+                            .font_semibold()
+                            .text_color(if toolbar_focused {
+                                pal.accent
+                            } else {
+                                pal.text_muted
+                            })
+                            .child(if toolbar_focused {
+                                "工具栏焦点 · Esc 返回"
+                            } else {
+                                "F6 工具栏"
+                            }),
                     )
                     .child(
                         div()
@@ -689,10 +887,11 @@ impl Render for MirrorApp {
             .items_center()
             .justify_center()
             .overflow_hidden()
+            .track_focus(&self.focus_handle)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                    this.focus_handle.focus(window, cx);
+                    this.focus_video(window, cx);
                     this.mouse_down = true;
                     if let Some((x, y)) = this.map_window_point_to_phone(ev.position) {
                         this.send_action(MirrorAction::Mouse {
@@ -724,7 +923,8 @@ impl Render for MirrorApp {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, _ev: &MouseDownEvent, _window, _cx| {
+                cx.listener(|this, _ev: &MouseDownEvent, window, cx| {
+                    this.focus_video(window, cx);
                     // Right-click acts as quick Android Back just like official Mi Mirror.
                     this.tap_android_key(ANDROID_KEY_BACK);
                 }),
@@ -811,21 +1011,49 @@ impl Render for MirrorApp {
             });
 
         let mute_btn = {
-            let muted = self.audio_muted;
-            let bg = if muted { pal.red_soft } else { pal.card_bg };
-            let fg = if muted { pal.red } else { pal.text_primary };
-            let border = if muted { pal.red } else { pal.border };
+            let muted = self.audio_muted || self.volume_bp == 0;
+            let vol_pct = (self.volume_bp / 100).min(100);
+            let audio_active = self.preview_mode
+                || self.runtime.as_ref().is_some_and(|rt| rt.audio_active());
+            let audio_err = self.runtime.as_ref().and_then(|rt| rt.audio_error());
+            let kbd_focused = focused_btn == Some(3);
+            let bg = if audio_err.is_some() || muted {
+                pal.red_soft
+            } else {
+                pal.card_bg
+            };
+            let fg = if audio_err.is_some() || muted {
+                pal.red
+            } else {
+                pal.text_primary
+            };
+            let border = if kbd_focused {
+                pal.accent
+            } else if audio_err.is_some() || muted {
+                pal.red
+            } else {
+                pal.border
+            };
+            let label = if audio_err.is_some() {
+                "音频异常".to_string()
+            } else if muted {
+                "已静音".to_string()
+            } else {
+                format!("音量 {vol_pct}%")
+            };
             div()
                 .id("btn-mute")
                 .h(px(28.0))
                 .px(px(8.0))
                 .rounded(px(7.0))
                 .bg(bg)
-                .border_1()
+                .when(kbd_focused, |el| el.border_2())
+                .when(!kbd_focused, |el| el.border_1())
                 .border_color(border)
                 .flex()
                 .items_center()
                 .justify_center()
+                .gap(px(5.0))
                 .cursor_pointer()
                 .whitespace_nowrap()
                 .text_size(px(11.0))
@@ -835,17 +1063,26 @@ impl Render for MirrorApp {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_mute(cx);
                 }))
-                .child(if muted { "已静音" } else { "静音" })
+                .when(!muted && audio_err.is_none() && audio_active, |el| {
+                    el.child(div().h(px(6.0)).w(px(6.0)).rounded_full().bg(pal.green))
+                })
+                .child(label)
         };
 
         let toolbar = h_flex()
+            .id("mirror-local-toolbar")
             .flex_shrink_0()
             .w_full()
             .h(px(46.0))
             .px(px(10.0))
             .bg(pal.bar_bg)
-            .border_t_1()
-            .border_color(pal.border)
+            .when(toolbar_focused, |el| {
+                el.border_t_2().border_color(pal.accent)
+            })
+            .when(!toolbar_focused, |el| {
+                el.border_t_1().border_color(pal.border)
+            })
+            .track_focus(&self.toolbar_focus_handle)
             .items_center()
             .justify_between()
             .gap(px(4.0))
@@ -853,13 +1090,13 @@ impl Render for MirrorApp {
                 h_flex()
                     .items_center()
                     .gap(px(4.0))
-                    .child(tool_btn("btn-back", "返回", pal, cx.listener(|this, _, _, _| {
+                    .child(tool_btn("btn-back", "返回", focused_btn == Some(0), pal, cx.listener(|this, _, _, _| {
                         this.tap_android_key(ANDROID_KEY_BACK);
                     })))
-                    .child(tool_btn("btn-home", "主页", pal, cx.listener(|this, _, _, _| {
+                    .child(tool_btn("btn-home", "主页", focused_btn == Some(1), pal, cx.listener(|this, _, _, _| {
                         this.tap_android_key(ANDROID_KEY_HOME);
                     })))
-                    .child(tool_btn("btn-recents", "多任务", pal, cx.listener(|this, _, _, _| {
+                    .child(tool_btn("btn-recents", "多任务", focused_btn == Some(2), pal, cx.listener(|this, _, _, _| {
                         this.tap_android_key(ANDROID_KEY_APP_SWITCH);
                     }))),
             )
@@ -868,26 +1105,16 @@ impl Render for MirrorApp {
                     .items_center()
                     .gap(px(4.0))
                     .child(mute_btn)
-                    .child(tool_btn("btn-vol-down", "音量-", pal, cx.listener(|this, _, _, cx| {
+                    .child(tool_btn("btn-vol-down", "音量-", focused_btn == Some(4), pal, cx.listener(|this, _, _, cx| {
                         this.adjust_volume(-800, cx);
                     })))
-                    .child(tool_btn("btn-vol-up", "音量+", pal, cx.listener(|this, _, _, cx| {
+                    .child(tool_btn("btn-vol-up", "音量+", focused_btn == Some(5), pal, cx.listener(|this, _, _, cx| {
                         this.adjust_volume(800, cx);
                     })))
-                    .child(tool_btn("btn-apps", "应用", pal, cx.listener(|this, _, _, cx| {
-                        this.show_apps_drawer = !this.show_apps_drawer;
-                        if this.show_apps_drawer
-                            && !this.preview_mode
-                            && let Some((ip, port, _)) = this.active_peer
-                        {
-                            this.send_action(MirrorAction::ListRecentApps {
-                                peer_ip: ip,
-                                peer_port: port,
-                            });
-                        }
-                        cx.notify();
+                    .child(tool_btn("btn-apps", "应用", focused_btn == Some(6), pal, cx.listener(|this, _, _, cx| {
+                        this.toggle_apps_drawer(cx);
                     })))
-                    .child(tool_btn("btn-idr", "刷新", pal, cx.listener(|this, _, _, _| {
+                    .child(tool_btn("btn-idr", "刷新", focused_btn == Some(7), pal, cx.listener(|this, _, _, _| {
                         this.send_action(MirrorAction::RequestKeyframe);
                     }))),
             );
@@ -897,7 +1124,6 @@ impl Render for MirrorApp {
             .size_full()
             .bg(pal.canvas_bg)
             .font_family(preferred_ui_font())
-            .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_key_up(cx.listener(Self::handle_key_up))
             .child(titlebar)
@@ -1104,6 +1330,7 @@ impl MirrorApp {
 fn tool_btn(
     id: &'static str,
     label: &'static str,
+    kbd_focused: bool,
     pal: MirrorPalette,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -1112,9 +1339,9 @@ fn tool_btn(
         .h(px(28.0))
         .px(px(8.0))
         .rounded(px(7.0))
-        .bg(pal.card_bg)
-        .border_1()
-        .border_color(pal.border)
+        .bg(if kbd_focused { pal.accent_soft } else { pal.card_bg })
+        .when(kbd_focused, |el| el.border_2().border_color(pal.accent))
+        .when(!kbd_focused, |el| el.border_1().border_color(pal.border))
         .flex()
         .items_center()
         .justify_center()
@@ -1122,7 +1349,7 @@ fn tool_btn(
         .whitespace_nowrap()
         .text_size(px(11.0))
         .font_semibold()
-        .text_color(pal.text_primary)
+        .text_color(if kbd_focused { pal.accent } else { pal.text_primary })
         .hover(move |s| s.bg(pal.card_hover))
         .on_click(on_click)
         .child(label)
@@ -1355,5 +1582,69 @@ mod tests {
         let (pw, ph) = compute_orientation_window_size((lw, lh), portrait, (1920.0, 1080.0))
             .expect("landscape -> portrait resize");
         assert!(ph > pw, "portrait window must be taller than wide: {pw}x{ph}");
+    }
+
+    #[test]
+    fn mirror_focus_state_toggles_f6_navigates_toolbar_and_returns_on_esc() {
+        let mut st = MirrorFocusState::default();
+        assert!(!st.toolbar_focused);
+        assert_eq!(
+            resolve_mirror_key(&mut st, "escape", false, false),
+            MirrorKeyDirective::ForwardToPhone
+        );
+        assert_eq!(
+            resolve_mirror_key(&mut st, "a", false, false),
+            MirrorKeyDirective::ForwardToPhone
+        );
+
+        // Press F6 -> enters local toolbar focus; held F6 does not bounce back.
+        assert_eq!(
+            resolve_mirror_key(&mut st, "f6", false, false),
+            MirrorKeyDirective::FocusToolbar
+        );
+        assert!(st.toolbar_focused);
+        assert_eq!(
+            resolve_mirror_key(&mut st, "f6", false, true),
+            MirrorKeyDirective::ConsumeOnly
+        );
+        assert!(st.toolbar_focused);
+
+        // Regular keys must NOT leak to phone while toolbar is focused.
+        assert_eq!(
+            resolve_mirror_key(&mut st, "a", false, false),
+            MirrorKeyDirective::ConsumeOnly
+        );
+
+        // Tab / Shift+Tab / Left / Right wrap cleanly across all 8 toolbar controls.
+        assert_eq!(
+            resolve_mirror_key(&mut st, "tab", false, false),
+            MirrorKeyDirective::ConsumeOnly
+        );
+        assert_eq!(st.toolbar_index, 1);
+        assert_eq!(
+            resolve_mirror_key(&mut st, "tab", true, false),
+            MirrorKeyDirective::ConsumeOnly
+        );
+        assert_eq!(st.toolbar_index, 0);
+        assert_eq!(
+            resolve_mirror_key(&mut st, "left", false, false),
+            MirrorKeyDirective::ConsumeOnly
+        );
+        assert_eq!(st.toolbar_index, TOOLBAR_BUTTON_COUNT - 1);
+        assert_eq!(
+            resolve_mirror_key(&mut st, "enter", false, false),
+            MirrorKeyDirective::ActivateToolbar(TOOLBAR_BUTTON_COUNT - 1)
+        );
+
+        // Esc returns immediately to phone passthrough.
+        assert_eq!(
+            resolve_mirror_key(&mut st, "escape", false, false),
+            MirrorKeyDirective::FocusVideo
+        );
+        assert!(!st.toolbar_focused);
+        assert_eq!(
+            resolve_mirror_key(&mut st, "enter", false, false),
+            MirrorKeyDirective::ForwardToPhone
+        );
     }
 }

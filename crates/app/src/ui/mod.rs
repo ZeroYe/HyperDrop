@@ -9,6 +9,7 @@
 mod home;
 mod plugins;
 mod radar;
+mod recipient_modal;
 mod send;
 mod settings;
 mod theme;
@@ -23,9 +24,9 @@ use crate::{
 };
 use anyhow::Result;
 use gpui_kit::{
-    App, AppContext as _, Bounds, Context, Entity, Image, ImageFormat, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TaskExt as _,
+    App, AppContext as _, Bounds, Context, Entity, ExternalPaths, Image, ImageFormat,
+    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, TaskExt as _,
     TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, div, point,
     prelude::FluentBuilder as _, px, size,
     component::{
@@ -131,6 +132,14 @@ pub enum HistoryFilter {
     Sent,
 }
 
+/// Per-device last failure detail surfaced via an inline warning badge on device cards
+/// (modeled on oplus-connect-gui's click-to-inspect failure feedback).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceIssue {
+    pub title: String,
+    pub detail: String,
+}
+
 pub struct HyperDropApp {
     pub(crate) is_send_window: bool,
     pub(crate) page: NavPage,
@@ -146,6 +155,10 @@ pub struct HyperDropApp {
     pub(crate) devices: Vec<DeviceEndpoint>,
     pub(crate) connected_peers: Vec<(std::net::Ipv4Addr, u16)>,
     pub(crate) phone_statuses: std::collections::BTreeMap<(std::net::Ipv4Addr, u16), hyperdrop_core::PhoneStatus>,
+    pub(crate) selected_peer: Option<(std::net::Ipv4Addr, u16)>,
+    pub(crate) peer_errors: std::collections::BTreeMap<(std::net::Ipv4Addr, u16), DeviceIssue>,
+    pub(crate) inspecting_peer_error: Option<(std::net::Ipv4Addr, u16)>,
+    pub(crate) recipient_modal: Option<recipient_modal::RecipientModalState>,
     pub(crate) history: Vec<TransferRecord>,
     pub(crate) recent_tab: RecentTab,
     pub(crate) history_filter: HistoryFilter,
@@ -489,9 +502,15 @@ impl HyperDropApp {
             show_qr_panel: false,
             qr_status,
             session_status,
-            devices,
+            devices: devices.clone(),
             connected_peers,
             phone_statuses: initial_phone_statuses,
+            selected_peer: preview_mode
+                .then(|| devices.first().map(|d| (d.ip, d.port)))
+                .flatten(),
+            peer_errors: std::collections::BTreeMap::new(),
+            inspecting_peer_error: None,
+            recipient_modal: None,
             history,
             recent_tab: RecentTab::Received,
             history_filter: HistoryFilter::All,
@@ -666,7 +685,15 @@ impl HyperDropApp {
                 self.cloud_busy = false;
                 self.cloud_notice = Some((ok, message));
             }
-            DaemonEvent::DevicesUpdated(d) => self.devices = d,
+            DaemonEvent::DevicesUpdated(d) => {
+                prune_device_ui_state(
+                    &d,
+                    &mut self.selected_peer,
+                    &mut self.peer_errors,
+                    &mut self.inspecting_peer_error,
+                );
+                self.devices = d;
+            }
             DaemonEvent::ConnectedPeersUpdated(peers) => self.connected_peers = peers,
             DaemonEvent::PhoneStatusesUpdated(statuses) => {
                 self.phone_statuses = statuses.into_iter().collect();
@@ -735,6 +762,24 @@ impl HyperDropApp {
             }
             DaemonEvent::SessionState(s) => self.session_status = s,
             DaemonEvent::TransferUpdated(tr) => {
+                if let Some(ref snap) = tr
+                    && let Some(pk) = snap.peer_key
+                {
+                    if snap.done && snap.failed {
+                        self.peer_errors.insert(
+                            pk,
+                            DeviceIssue {
+                                title: format!("{}失败", snap.direction),
+                                detail: snap.status.clone(),
+                            },
+                        );
+                    } else if !snap.failed && !snap.cancelled {
+                        self.peer_errors.remove(&pk);
+                        if self.inspecting_peer_error == Some(pk) {
+                            self.inspecting_peer_error = None;
+                        }
+                    }
+                }
                 if let Some(ref snap) = tr
                     && snap.done
                 {
@@ -1030,14 +1075,158 @@ impl HyperDropApp {
         }
     }
 
-    pub(crate) fn paste_from_clipboard_into_queue(&mut self, cx: &mut Context<Self>) {
-        let Some(item) = cx.read_from_clipboard() else {
-            self.inline_notice = Some("剪贴板为空，可先复制文件路径或文本后再粘贴。".into());
+    pub(crate) fn handle_general_file_drop(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        // When logged in and multiple devices are available in the main window, prompt to pick
+        // the target device (matching oplus-connect-gui's non-card drop interaction).
+        if !self.is_send_window && self.account.is_some() && self.devices.len() >= 2 {
+            let targets =
+                recipient_modal::sort_targets_connected_first(&self.devices, &self.connected_peers);
+            let selected_idx = self
+                .selected_peer
+                .and_then(|sel| targets.iter().position(|d| (d.ip, d.port) == sel))
+                .unwrap_or(0);
+            let focus = cx.focus_handle();
+            focus.focus(window, cx);
+            if let Some(mut old) = self.recipient_modal.take() {
+                old.cleanup_temp_dir();
+            }
+            self.recipient_modal = Some(recipient_modal::RecipientModalState {
+                focus_handle: focus,
+                targets,
+                selected_idx,
+                kind: recipient_modal::RecipientModalKind::Files {
+                    paths: paths.to_vec(),
+                },
+            });
+            cx.notify();
+            return;
+        }
+        self.add_paths_to_queue(paths, cx);
+    }
+
+    pub(crate) fn open_clipboard_image_review(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (images, temp_dir) = if self.preview_mode {
+            (recipient_modal::build_demo_preview_images(), None)
+        } else {
+            let clip_text = cx.read_from_clipboard().and_then(|i| i.text());
+            match recipient_modal::stage_clipboard_images(clip_text.as_deref()) {
+                Some(pair) => pair,
+                None => {
+                    self.inline_notice =
+                        Some("剪贴板中未检测到图片，可先截图或复制图片文件后再试。".into());
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        if images.is_empty() {
+            self.inline_notice = Some("剪贴板中未检测到可发送的图片。".into());
+            cx.notify();
+            return;
+        }
+        let targets =
+            recipient_modal::sort_targets_connected_first(&self.devices, &self.connected_peers);
+        let selected_idx = self
+            .selected_peer
+            .and_then(|sel| targets.iter().position(|d| (d.ip, d.port) == sel))
+            .unwrap_or(0);
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        if let Some(mut old) = self.recipient_modal.take() {
+            old.cleanup_temp_dir();
+        }
+        self.inline_notice = None;
+        self.recipient_modal = Some(recipient_modal::RecipientModalState {
+            focus_handle: focus,
+            targets,
+            selected_idx,
+            kind: recipient_modal::RecipientModalKind::ClipboardImages {
+                images,
+                page: 0,
+                temp_dir,
+            },
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_recipient_modal(&mut self, target_idx: usize, cx: &mut Context<Self>) {
+        let Some(modal) = self.recipient_modal.take() else {
+            return;
+        };
+        let Some(dev) = modal.targets.get(target_idx).cloned() else {
             cx.notify();
             return;
         };
-        let Some(text) = item.text() else {
-            self.inline_notice = Some("暂不支持粘贴该剪贴板格式，请直接拖放文件或点击「添加文件」。".into());
+        let files = modal.paths();
+        self.selected_peer = Some((dev.ip, dev.port));
+        self.dispatch_send(dev, files, cx);
+    }
+
+    pub(crate) fn stage_recipient_modal_files(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.recipient_modal.take() else {
+            return;
+        };
+        let files = modal.paths();
+        self.add_paths_to_queue(&files, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_recipient_modal(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut modal) = self.recipient_modal.take() {
+            modal.cleanup_temp_dir();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn paste_from_clipboard_into_queue(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clip_text = cx.read_from_clipboard().and_then(|i| i.text());
+        if let Some((images, temp_dir)) = recipient_modal::stage_clipboard_images(clip_text.as_deref())
+            && !images.is_empty()
+        {
+            let targets =
+                recipient_modal::sort_targets_connected_first(&self.devices, &self.connected_peers);
+            let selected_idx = self
+                .selected_peer
+                .and_then(|sel| targets.iter().position(|d| (d.ip, d.port) == sel))
+                .unwrap_or(0);
+            let focus = cx.focus_handle();
+            focus.focus(window, cx);
+            if let Some(mut old) = self.recipient_modal.take() {
+                old.cleanup_temp_dir();
+            }
+            self.inline_notice = None;
+            self.recipient_modal = Some(recipient_modal::RecipientModalState {
+                focus_handle: focus,
+                targets,
+                selected_idx,
+                kind: recipient_modal::RecipientModalKind::ClipboardImages {
+                    images,
+                    page: 0,
+                    temp_dir,
+                },
+            });
+            cx.notify();
+            return;
+        }
+        let Some(text) = clip_text else {
+            self.inline_notice =
+                Some("剪贴板为空或暂不支持该格式，可复制图片、文件路径或文本后再粘贴。".into());
             cx.notify();
             return;
         };
@@ -1060,7 +1249,7 @@ impl HyperDropApp {
             }
         }
         if !existing_paths.is_empty() {
-            self.add_paths_to_queue(&existing_paths, cx);
+            self.handle_general_file_drop(&existing_paths, window, cx);
             return;
         }
         // Save clipboard text as a temporary UTF-8 note file so it can be sent cleanly via MiShare.
@@ -1504,6 +1693,43 @@ impl HyperDropApp {
         cx.notify();
     }
 
+    pub(crate) fn select_peer(
+        &mut self,
+        peer_key: (std::net::Ipv4Addr, u16),
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_peer != Some(peer_key) {
+            self.selected_peer = Some(peer_key);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_inspect_peer_error(
+        &mut self,
+        peer_key: (std::net::Ipv4Addr, u16),
+        cx: &mut Context<Self>,
+    ) {
+        if self.inspecting_peer_error == Some(peer_key) {
+            self.inspecting_peer_error = None;
+        } else {
+            self.selected_peer = Some(peer_key);
+            self.inspecting_peer_error = Some(peer_key);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_peer_error(
+        &mut self,
+        peer_key: (std::net::Ipv4Addr, u16),
+        cx: &mut Context<Self>,
+    ) {
+        self.peer_errors.remove(&peer_key);
+        if self.inspecting_peer_error == Some(peer_key) {
+            self.inspecting_peer_error = None;
+        }
+        cx.notify();
+    }
+
     pub(crate) fn run_diagnostics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.diag_copied = false;
         if self.preview_mode {
@@ -1879,20 +2105,26 @@ impl HyperDropApp {
 
     fn render_sidebar(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let expanded = self.sidebar_expanded;
-        let rail_w = if expanded { 172.0 } else { 54.0 };
+        let rail_w = if expanded {
+            theme::SIDEBAR_WIDTH_EXPANDED_PX
+        } else {
+            theme::SIDEBAR_WIDTH_COMPACT_PX
+        };
+        let online_count = self.connected_peers.len();
 
         let nav_item = |page: NavPage,
                         icon_name: AppIcon,
                         label: &'static str,
+                        badge_count: Option<usize>,
                         cx: &mut Context<Self>| {
             let active = self.page == page;
             let mut item = h_flex()
                 .id(SharedString::from(format!("nav-{}", page.slug())))
                 .relative()
                 .w_full()
-                .h(px(36.0))
+                .h(px(theme::SIDEBAR_ITEM_HEIGHT_PX))
                 .px(px(if expanded { 10.0 } else { 0.0 }))
-                .rounded(px(9.0))
+                .rounded(px(theme::RADIUS_CARD_SM))
                 .items_center()
                 .justify_center()
                 .when(expanded, |el| el.justify_start().gap(px(10.0)))
@@ -1904,20 +2136,7 @@ impl HyperDropApp {
             if active {
                 item = item.bg(pal.accent_soft);
             } else {
-                item = item.hover(move |s| s.bg(pal.card_hover));
-            }
-
-            if active {
-                item = item.child(
-                    div()
-                        .absolute()
-                        .left(px(0.0))
-                        .top(px(8.0))
-                        .bottom(px(8.0))
-                        .w(px(3.0))
-                        .rounded_full()
-                        .bg(pal.accent),
-                );
+                item = item.hover(move |s| s.bg(pal.subtle_btn_bg));
             }
 
             item = item.child(
@@ -1929,7 +2148,12 @@ impl HyperDropApp {
             if expanded {
                 item = item.child(
                     div()
-                        .text_size(px(12.5))
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(theme::FONT_BODY))
                         .when(active, |el| el.font_semibold())
                         .text_color(if active {
                             pal.accent
@@ -1937,6 +2161,35 @@ impl HyperDropApp {
                             pal.text_primary
                         })
                         .child(label),
+                );
+                if let Some(count) = badge_count {
+                    item = item.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded_full()
+                            .bg(if active { pal.accent } else { pal.green_soft })
+                            .text_size(px(10.5))
+                            .font_semibold()
+                            .text_color(if active {
+                                pal.accent_fg
+                            } else {
+                                pal.green_text
+                            })
+                            .child(count.to_string()),
+                    );
+                }
+            } else if badge_count.is_some() {
+                item = item.child(
+                    div()
+                        .absolute()
+                        .right(px(8.0))
+                        .top(px(7.0))
+                        .h(px(6.5))
+                        .w(px(6.5))
+                        .rounded_full()
+                        .bg(pal.green),
                 );
             }
 
@@ -1967,15 +2220,23 @@ impl HyperDropApp {
             .bg(pal.sidebar_bg)
             .border_r_1()
             .border_color(pal.divider)
-            .p(px(8.0))
+            .px(px(if expanded { 10.0 } else { 8.0 }))
+            .py(px(10.0))
             .gap(px(4.0))
-            .child(nav_item(NavPage::Home, AppIcon::House, "首页", cx))
-            .child(nav_item(NavPage::Plugins, AppIcon::Blocks, "扩展插件", cx))
+            .child(nav_item(
+                NavPage::Home,
+                AppIcon::House,
+                "设备与互传",
+                (online_count > 0).then_some(online_count),
+                cx,
+            ))
+            .child(nav_item(NavPage::Plugins, AppIcon::Blocks, "扩展插件", None, cx))
+            .child(nav_item(NavPage::History, AppIcon::Clock, "传输历史", None, cx))
             .child(
                 div()
                     .w_full()
                     .h(px(1.0))
-                    .my(px(4.0))
+                    .my(px(6.0))
                     .bg(pal.divider),
             )
             .when(expanded, |el| {
@@ -1986,26 +2247,34 @@ impl HyperDropApp {
                         .text_size(px(10.5))
                         .font_semibold()
                         .text_color(pal.text_muted)
-                        .child("设置与管理"),
+                        .child("系统设置"),
                 )
             })
-            .child(nav_item(NavPage::General, AppIcon::Settings, "常规", cx))
+            .child(nav_item(NavPage::General, AppIcon::Settings, "常规设置", None, cx))
             .child(nav_item(
                 NavPage::Transfer,
                 AppIcon::SlidersHorizontal,
                 "传输与剪贴板",
+                None,
                 cx,
             ))
-            .child(nav_item(NavPage::Account, AppIcon::User, "小米账号", cx))
-            .child(nav_item(NavPage::History, AppIcon::Clock, "传输历史", cx))
+            .child(nav_item(NavPage::Account, AppIcon::User, "小米账号", None, cx))
             .child(nav_item(
                 NavPage::Diagnostics,
                 AppIcon::Activity,
                 "诊断与日志",
+                None,
                 cx,
             ))
             .child(div().flex_1())
-            .child(nav_item(NavPage::About, AppIcon::Info, "关于", cx))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(1.0))
+                    .mb(px(4.0))
+                    .bg(pal.divider),
+            )
+            .child(nav_item(NavPage::About, AppIcon::Info, "关于", None, cx))
     }
 }
 
@@ -2040,13 +2309,22 @@ impl Render for HyperDropApp {
         };
 
         v_flex()
+            .id("hyperdrop-root")
+            .relative()
             .size_full()
             .overflow_hidden()
             .bg(pal.canvas_bg)
             .text_color(pal.text_primary)
             .font_family(theme::preferred_ui_font())
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.handle_general_file_drop(paths.paths(), window, cx);
+            }))
+            .on_key_down(cx.listener(recipient_modal::handle_modal_key_down))
             .child(self.render_chrome_bar(pal, cx))
             .child(body)
+            .when_some(recipient_modal::render_recipient_modal(self, pal, cx), |root, modal| {
+                root.child(modal)
+            })
     }
 }
 
@@ -2241,4 +2519,73 @@ fn build_preview_fixture() -> (
         demo_history,
         demo_qr,
     )
+}
+
+/// Remove stale selection and error diagnostics when devices leave the LAN discovery list.
+pub(crate) fn prune_device_ui_state(
+    devices: &[DeviceEndpoint],
+    selected_peer: &mut Option<(std::net::Ipv4Addr, u16)>,
+    peer_errors: &mut std::collections::BTreeMap<(std::net::Ipv4Addr, u16), DeviceIssue>,
+    inspecting_peer_error: &mut Option<(std::net::Ipv4Addr, u16)>,
+) {
+    let present = |k: &(std::net::Ipv4Addr, u16)| devices.iter().any(|d| (d.ip, d.port) == *k);
+    if let Some(sel) = *selected_peer
+        && !present(&sel)
+    {
+        *selected_peer = None;
+    }
+    peer_errors.retain(|k, _| present(k));
+    if let Some(insp) = *inspecting_peer_error
+        && !peer_errors.contains_key(&insp)
+    {
+        *inspecting_peer_error = None;
+    }
+}
+
+#[cfg(test)]
+mod device_state_tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn sample_dev(ip: Ipv4Addr, port: u16, name: &str) -> DeviceEndpoint {
+        DeviceEndpoint {
+            local_ip: Ipv4Addr::new(192, 168, 1, 10),
+            ip,
+            port,
+            name: name.into(),
+            device_type: 1,
+            instance: name.into(),
+        }
+    }
+
+    #[test]
+    fn prune_device_ui_state_retains_live_and_clears_departed_peers() {
+        let k1 = (Ipv4Addr::new(192, 168, 1, 24), 51888);
+        let k2 = (Ipv4Addr::new(192, 168, 1, 25), 51888);
+        let mut selected = Some(k2);
+        let mut errors = std::collections::BTreeMap::new();
+        errors.insert(
+            k1,
+            DeviceIssue {
+                title: "发送失败".into(),
+                detail: "对端拒绝接收".into(),
+            },
+        );
+        errors.insert(
+            k2,
+            DeviceIssue {
+                title: "连接失败".into(),
+                detail: "握手超时".into(),
+            },
+        );
+        let mut inspecting = Some(k2);
+
+        let remaining = vec![sample_dev(k1.0, k1.1, "Xiaomi 17 Pro")];
+        prune_device_ui_state(&remaining, &mut selected, &mut errors, &mut inspecting);
+
+        assert_eq!(selected, None);
+        assert_eq!(inspecting, None);
+        assert_eq!(errors.len(), 1);
+        assert!(errors.contains_key(&k1));
+    }
 }

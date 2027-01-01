@@ -419,10 +419,14 @@ impl TsVideoDemuxer {
         let body_end = (3 + sec_len).saturating_sub(4);
         let prog_info_len = (((sec[10] & 0x0F) as usize) << 8) | (sec[11] as usize);
         let mut i = 12 + prog_info_len;
+        let prev_v = self.video_pid;
+        let prev_a = self.audio_pid;
+        let mut discovered = Vec::new();
         while i + 5 <= body_end && i + 5 <= sec.len() {
             let stream_type = sec[i];
             let es_pid = (((sec[i + 1] & 0x1F) as u16) << 8) | (sec[i + 2] as u16);
             let es_info_len = (((sec[i + 3] & 0x0F) as usize) << 8) | (sec[i + 4] as usize);
+            discovered.push((stream_type, es_pid));
             match stream_type {
                 STREAM_TYPE_H264 => {
                     self.video_pid = Some(es_pid);
@@ -433,6 +437,13 @@ impl TsVideoDemuxer {
                 _ => {}
             }
             i += 5 + es_info_len;
+        }
+        if self.video_pid != prev_v || self.audio_pid != prev_a {
+            tracing::info!(
+                "[ts] PMT streams={discovered:02x?} selected video_pid={:04x?} audio_pid={:04x?}",
+                self.video_pid,
+                self.audio_pid
+            );
         }
     }
 }

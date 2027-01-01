@@ -354,8 +354,9 @@ fn render_drop_zone_card(
         })
         .p(px(14.0))
         .gap(px(10.0))
-        .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-            this.add_paths_to_queue(paths.paths(), cx);
+        .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+            cx.stop_propagation();
+            this.handle_general_file_drop(paths.paths(), window, cx);
         }));
 
     if app.send_queue.is_empty() {
@@ -384,12 +385,14 @@ fn render_drop_zone_card(
                                 .text_size(px(12.5))
                                 .font_semibold()
                                 .text_color(pal.text_primary)
-                                .child("拖放文件到这里，或直接拖到上方设备"),
+                                .child("拖放到上方设备卡片直发，或拖到此处选择目标设备"),
                         ),
                 )
                 .child(
                     h_flex()
                         .items_center()
+                        .flex_wrap()
+                        .justify_center()
                         .gap(px(8.0))
                         .child(action_chip(
                             "home-add-files",
@@ -412,13 +415,23 @@ fn render_drop_zone_card(
                             }),
                         ))
                         .child(action_chip(
+                            "home-clip-image",
+                            AppIcon::Image,
+                            "发剪贴板图",
+                            false,
+                            pal,
+                            cx.listener(|this, _, window, cx| {
+                                this.open_clipboard_image_review(window, cx);
+                            }),
+                        ))
+                        .child(action_chip(
                             "home-paste-clip",
                             AppIcon::ClipboardPaste,
                             "粘贴",
                             false,
                             pal,
-                            cx.listener(|this, _, _window, cx| {
-                                this.paste_from_clipboard_into_queue(cx);
+                            cx.listener(|this, _, window, cx| {
+                                this.paste_from_clipboard_into_queue(window, cx);
                             }),
                         )),
                 ),

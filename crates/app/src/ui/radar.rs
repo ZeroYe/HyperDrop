@@ -529,6 +529,7 @@ fn render_radar_card(
             _ => pal.text_muted,
         };
         let show_done_check = matches!(transfer_info, Some((_, true, false, _)));
+        let has_issue = app.peer_errors.contains_key(&peer_key);
         let dev_click = dev.clone();
         let dev_drop = dev.clone();
         let has_queue = !app.send_queue.is_empty();
@@ -544,9 +545,12 @@ fn render_radar_card(
                 .w(px(RADAR_NODE_W))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_peer(peer_key, cx);
                     this.trigger_device_send(dev_click.clone(), window, cx);
                 }))
                 .on_drop::<ExternalPaths>(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                    cx.stop_propagation();
+                    this.select_peer(peer_key, cx);
                     this.send_dropped_files_to_device(dev_drop.clone(), paths.paths(), window, cx);
                 }))
                 .child(
@@ -559,13 +563,17 @@ fn render_radar_card(
                                 .h(px(46.0))
                                 .w(px(46.0))
                                 .rounded_full()
-                                .bg(if connected && has_queue {
+                                .bg(if has_issue {
+                                    pal.red_soft
+                                } else if connected && has_queue {
                                     pal.accent_soft
                                 } else {
                                     pal.card_bg
                                 })
                                 .border_1()
-                                .border_color(if connected {
+                                .border_color(if has_issue {
+                                    pal.red_border
+                                } else if connected {
                                     pal.accent_border
                                 } else {
                                     pal.border
@@ -578,13 +586,43 @@ fn render_radar_card(
                                 .child(
                                     theme::icon(theme::device_icon(dev.device_type))
                                         .size(px(21.0))
-                                        .text_color(if connected {
+                                        .text_color(if has_issue {
+                                            pal.red
+                                        } else if connected {
                                             pal.accent
                                         } else {
                                             pal.text_secondary
                                         }),
                                 )
-                                .child(if show_done_check {
+                                .child(if has_issue {
+                                    div()
+                                        .id(gpui_kit::SharedString::from(format!(
+                                            "{id_prefix}-radar-err-{idx}"
+                                        )))
+                                        .absolute()
+                                        .right(px(-4.0))
+                                        .top(px(-4.0))
+                                        .h(px(18.0))
+                                        .w(px(18.0))
+                                        .rounded_full()
+                                        .bg(pal.red)
+                                        .border_2()
+                                        .border_color(pal.card_bg)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_inspect_peer_error(peer_key, cx);
+                                        }))
+                                        .child(
+                                            theme::icon(AppIcon::TriangleAlert)
+                                                .size(px(10.0))
+                                                .text_color(gpui_kit::rgb(0xFFFFFF)),
+                                        )
+                                        .into_any_element()
+                                } else if show_done_check {
                                     div()
                                         .absolute()
                                         .right(px(-2.0))
@@ -603,6 +641,7 @@ fn render_radar_card(
                                                 .size(px(9.0))
                                                 .text_color(gpui_kit::rgb(0xFFFFFF)),
                                         )
+                                        .into_any_element()
                                 } else {
                                     div()
                                         .absolute()
@@ -614,6 +653,7 @@ fn render_radar_card(
                                         .bg(if connected { pal.green } else { pal.amber })
                                         .border_2()
                                         .border_color(pal.card_bg)
+                                        .into_any_element()
                                 }),
                         )
                         .child(
@@ -662,10 +702,31 @@ fn render_radar_card(
         .border_color(pal.border)
         .items_center()
         .py(px(6.0))
-        .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-            this.add_paths_to_queue(paths.paths(), cx);
+        .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+            cx.stop_propagation();
+            this.handle_general_file_drop(paths.paths(), window, cx);
         }))
         .child(stage);
+
+    if let Some(insp_key) = app.inspecting_peer_error
+        && let Some(issue) = app.peer_errors.get(&insp_key)
+    {
+        let peer_name = app
+            .devices
+            .iter()
+            .find(|d| (d.ip, d.port) == insp_key)
+            .map(|d| d.name.as_str())
+            .unwrap_or("设备");
+        card = card.child(
+            div()
+                .w_full()
+                .px(px(12.0))
+                .pb(px(8.0))
+                .child(render_device_issue_panel(
+                    id_prefix, insp_key, peer_name, issue, pal, cx,
+                )),
+        );
+    }
 
     if overflow_count > 0 {
         card = card.child(
@@ -712,88 +773,208 @@ fn render_radar_card(
     card
 }
 
+/// Inline failure inspection card surfaced when clicking a device's red warning icon
+/// (modeled on oplus-connect-gui's cast/device error details feedback).
+fn render_device_issue_panel(
+    id_prefix: &'static str,
+    peer_key: (std::net::Ipv4Addr, u16),
+    peer_name: &str,
+    issue: &super::DeviceIssue,
+    pal: Palette,
+    cx: &mut Context<HyperDropApp>,
+) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .px(px(11.0))
+        .py(px(9.0))
+        .rounded(px(theme::RADIUS_CARD_SM))
+        .bg(pal.red_soft)
+        .border_1()
+        .border_color(pal.red_border)
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .items_start()
+                .gap(px(8.0))
+                .child(
+                    theme::icon(AppIcon::TriangleAlert)
+                        .flex_shrink_0()
+                        .mt(px(2.0))
+                        .size(px(14.0))
+                        .text_color(pal.red),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(theme::FONT_CAPTION))
+                                .font_semibold()
+                                .text_color(pal.red)
+                                .child(format!("{peer_name} · {}", issue.title)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme::FONT_XS))
+                                .text_color(pal.text_secondary)
+                                .child(issue.detail.clone()),
+                        ),
+                ),
+        )
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id(gpui_kit::SharedString::from(format!(
+                            "{id_prefix}-issue-diag-{}-{}",
+                            peer_key.0, peer_key.1
+                        )))
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(pal.card_bg)
+                        .border_1()
+                        .border_color(pal.border)
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .font_semibold()
+                        .text_color(pal.text_primary)
+                        .hover(move |s| s.bg(pal.card_hover))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.navigate_to(NavPage::Diagnostics, window, cx);
+                        }))
+                        .child("诊断"),
+                )
+                .child(
+                    div()
+                        .id(gpui_kit::SharedString::from(format!(
+                            "{id_prefix}-issue-close-{}-{}",
+                            peer_key.0, peer_key.1
+                        )))
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(pal.subtle_btn_bg)
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .font_semibold()
+                        .text_color(pal.text_secondary)
+                        .hover(move |s| s.bg(pal.subtle_btn_hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.dismiss_peer_error(peer_key, cx);
+                        }))
+                        .child("忽略"),
+                ),
+        )
+}
+
 fn render_device_list_card(
     app: &HyperDropApp,
     pal: Palette,
     id_prefix: &'static str,
     cx: &mut Context<HyperDropApp>,
 ) -> impl IntoElement {
-    let mut card = v_flex()
-        .id(gpui_kit::SharedString::from(format!("{id_prefix}-list-card")))
-        .w_full()
-        .rounded(px(pal.radius))
-        .bg(pal.card_bg)
-        .border_1()
-        .border_color(pal.border)
-        .overflow_hidden()
-        .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-            this.add_paths_to_queue(paths.paths(), cx);
-        }));
-
     if app.devices.is_empty() {
-        return card.child(
-            v_flex()
-                .w_full()
-                .py(px(36.0))
-                .px(px(16.0))
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .h(px(44.0))
-                        .w(px(44.0))
-                        .rounded_full()
-                        .bg(pal.card_subtle)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            theme::icon(AppIcon::Wifi)
-                                .size(px(20.0))
-                                .text_color(pal.text_muted),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_semibold()
-                        .text_color(pal.text_primary)
-                        .child(if app.account.is_none() {
-                            "请先登录小米账号"
-                        } else {
-                            "暂未发现附近的小米设备"
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(pal.text_muted)
-                        .child(if app.account.is_none() {
-                            "登录同账号后自动发现同一局域网内的手机与平板"
-                        } else {
-                            "请确保手机/平板与电脑在同一局域网，并开启小米互传"
-                        }),
-                )
-                .when(app.account.is_none(), |el| {
-                    el.child(
-                        Button::new(gpui_kit::SharedString::from(format!(
-                            "{id_prefix}-list-login"
-                        )))
-                        .primary()
-                        .label("前往扫码登录")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.navigate_to(NavPage::Account, window, cx);
-                            this.start_qr_login(cx);
-                        })),
+        return v_flex()
+            .id(gpui_kit::SharedString::from(format!("{id_prefix}-list-card")))
+            .w_full()
+            .rounded(px(pal.radius))
+            .bg(pal.card_bg)
+            .border_1()
+            .border_color(pal.border)
+            .overflow_hidden()
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                this.add_paths_to_queue(paths.paths(), cx);
+            }))
+            .child(
+                v_flex()
+                    .w_full()
+                    .py(px(36.0))
+                    .px(px(16.0))
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .h(px(44.0))
+                            .w(px(44.0))
+                            .rounded_full()
+                            .bg(pal.card_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                theme::icon(AppIcon::Wifi)
+                                    .size(px(20.0))
+                                    .text_color(pal.text_muted),
+                            ),
                     )
-                }),
-        );
+                    .child(
+                        div()
+                            .text_size(px(theme::FONT_BODY))
+                            .font_semibold()
+                            .text_color(pal.text_primary)
+                            .child(if app.account.is_none() {
+                                "请先登录小米账号"
+                            } else {
+                                "暂未发现附近的小米设备"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::FONT_CAPTION))
+                            .text_color(pal.text_muted)
+                            .child(if app.account.is_none() {
+                                "登录同账号后自动发现同一局域网内的手机与平板"
+                            } else {
+                                "请确保手机/平板与电脑在同一局域网，并开启小米互传"
+                            }),
+                    )
+                    .when(app.account.is_none(), |el| {
+                        el.child(
+                            Button::new(gpui_kit::SharedString::from(format!(
+                                "{id_prefix}-list-login"
+                            )))
+                            .primary()
+                            .label("前往扫码登录")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.navigate_to(NavPage::Account, window, cx);
+                                this.start_qr_login(cx);
+                            })),
+                        )
+                    }),
+            );
     }
 
-    let total = app.devices.len();
+    let mut stack = v_flex()
+        .id(gpui_kit::SharedString::from(format!("{id_prefix}-list-card")))
+        .w_full()
+        .gap(px(8.0))
+        .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+            cx.stop_propagation();
+            this.handle_general_file_drop(paths.paths(), window, cx);
+        }));
+
     for (idx, dev) in app.devices.iter().enumerate() {
         let peer_key = (dev.ip, dev.port);
         let connected = app.connected_peers.contains(&peer_key);
+        let is_selected = app.selected_peer == Some(peer_key);
+        let peer_issue = app.peer_errors.get(&peer_key);
+        let inspecting_issue = app.inspecting_peer_error == Some(peer_key) && peer_issue.is_some();
         let phone_status = app.phone_statuses.get(&peer_key).copied();
         let battery = phone_status.and_then(|s| s.battery);
         let ringing = phone_status.and_then(|s| s.ringing);
@@ -819,277 +1000,404 @@ fn render_device_list_card(
             _ => "发送文件".to_string(),
         };
 
-        let mut row = h_flex()
+        let card_bg = if is_selected {
+            pal.selection_bg
+        } else {
+            pal.card_bg
+        };
+        let card_border = if peer_issue.is_some() {
+            pal.red_border
+        } else if is_selected {
+            pal.accent_border
+        } else {
+            pal.border
+        };
+
+        let subline = format!(
+            "{} · {} · 拖入文件直传",
+            theme::device_kind_label(dev.device_type),
+            dev.ip
+        );
+
+        let mut device_card = v_flex()
             .id(gpui_kit::SharedString::from(format!(
                 "{id_prefix}-list-row-{idx}"
             )))
             .w_full()
             .px(px(14.0))
-            .py(px(11.0))
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .hover(move |s| s.bg(pal.card_hover))
+            .py(px(12.0))
+            .gap(px(9.0))
+            .rounded(px(pal.radius))
+            .bg(card_bg)
+            .border_1()
+            .border_color(card_border)
+            .cursor_pointer()
+            .hover(move |s| {
+                s.bg(if is_selected {
+                    pal.selection_bg
+                } else {
+                    pal.card_hover
+                })
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_peer(peer_key, cx);
+            }))
             .on_drop::<ExternalPaths>(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                cx.stop_propagation();
+                this.select_peer(peer_key, cx);
                 this.send_dropped_files_to_device(dev_drop.clone(), paths.paths(), window, cx);
-            }));
-
-        if idx + 1 < total {
-            row = row.border_b_1().border_color(pal.divider);
-        }
-
-        row = row
+            }))
             .child(
                 h_flex()
-                    .flex_1()
-                    .min_w_0()
+                    .w_full()
                     .items_center()
+                    .justify_between()
                     .gap(px(10.0))
                     .child(
-                        div()
-                            .flex_shrink_0()
-                            .relative()
-                            .h(px(38.0))
-                            .w(px(38.0))
-                            .rounded(px(10.0))
-                            .bg(if connected { pal.accent_soft } else { pal.card_subtle })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                theme::icon(theme::device_icon(dev.device_type))
-                                    .size(px(18.0))
-                                    .text_color(if connected {
-                                        pal.accent
-                                    } else {
-                                        pal.text_secondary
-                                    }),
-                            ),
-                    )
-                    .child(
-                        v_flex()
+                        h_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap(px(2.0))
+                            .items_center()
+                            .gap(px(11.0))
                             .child(
-                                h_flex()
-                                    .min_w_0()
+                                div()
+                                    .flex_shrink_0()
+                                    .relative()
+                                    .h(px(40.0))
+                                    .w(px(40.0))
+                                    .rounded(px(11.0))
+                                    .bg(if peer_issue.is_some() {
+                                        pal.red_soft
+                                    } else if connected {
+                                        pal.accent_soft
+                                    } else {
+                                        pal.card_subtle
+                                    })
+                                    .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .justify_center()
                                     .child(
-                                        div()
-                                            .min_w_0()
-                                            .text_size(px(13.0))
-                                            .font_semibold()
-                                            .text_color(pal.text_primary)
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .child(dev.name.clone()),
+                                        theme::icon(theme::device_icon(dev.device_type))
+                                            .size(px(19.0))
+                                            .text_color(if peer_issue.is_some() {
+                                                pal.red
+                                            } else if connected {
+                                                pal.accent
+                                            } else {
+                                                pal.text_secondary
+                                            }),
                                     )
                                     .child(
                                         div()
-                                            .flex_shrink_0()
-                                            .px(px(6.0))
-                                            .py(px(1.0))
+                                            .absolute()
+                                            .right(px(-2.0))
+                                            .bottom(px(-2.0))
+                                            .h(px(11.0))
+                                            .w(px(11.0))
                                             .rounded_full()
-                                            .bg(if connected {
-                                                pal.green_soft
-                                            } else {
-                                                pal.amber_soft
-                                            })
-                                            .text_size(px(10.0))
-                                            .font_semibold()
-                                            .text_color(if connected {
-                                                pal.green_text
+                                            .bg(if peer_issue.is_some() {
+                                                pal.red
+                                            } else if connected {
+                                                pal.green
                                             } else {
                                                 pal.amber
                                             })
-                                            .child(if connected { "已连接" } else { "待连接" }),
-                                    )
-                                    .when_some(battery.filter(|_| connected), |el, bat| {
-                                        let (bat_icon, bat_bg, bat_fg) = if bat.charging {
-                                            (AppIcon::BatteryCharging, pal.green_soft, pal.green_text)
-                                        } else if bat.percent <= 20 {
-                                            (AppIcon::BatteryLow, pal.red_soft, pal.red)
-                                        } else if bat.percent <= 60 {
-                                            (AppIcon::BatteryMedium, pal.card_subtle, pal.text_secondary)
-                                        } else {
-                                            (AppIcon::BatteryFull, pal.card_subtle, pal.text_secondary)
-                                        };
-                                        el.child(
-                                            h_flex()
-                                                .flex_shrink_0()
-                                                .px(px(6.0))
-                                                .py(px(1.0))
-                                                .rounded_full()
-                                                .bg(bat_bg)
-                                                .items_center()
-                                                .gap(px(3.0))
-                                                .text_size(px(10.0))
-                                                .font_semibold()
-                                                .text_color(bat_fg)
-                                                .child(
-                                                    theme::icon(bat_icon)
-                                                        .size(px(11.0))
-                                                        .text_color(bat_fg),
-                                                )
-                                                .child(format!("{}%", bat.percent)),
-                                        )
-                                    }),
+                                            .border_2()
+                                            .border_color(pal.card_bg),
+                                    ),
                             )
                             .child(
-                                div()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_size(px(11.0))
-                                    .text_color(pal.text_muted)
-                                    .child(format!(
-                                        "{} · {}",
-                                        theme::device_kind_label(dev.device_type),
-                                        dev.ip
-                                    )),
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(3.0))
+                                    .child(
+                                        h_flex()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .text_size(px(theme::FONT_BODY))
+                                                    .font_semibold()
+                                                    .text_color(pal.text_primary)
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .child(dev.name.clone()),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .flex_shrink_0()
+                                                    .px(px(6.5))
+                                                    .py(px(1.5))
+                                                    .rounded_full()
+                                                    .bg(if connected {
+                                                        pal.green_soft
+                                                    } else {
+                                                        pal.amber_soft
+                                                    })
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .text_size(px(10.0))
+                                                    .font_semibold()
+                                                    .text_color(if connected {
+                                                        pal.green_text
+                                                    } else {
+                                                        pal.amber
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .h(px(5.0))
+                                                            .w(px(5.0))
+                                                            .rounded_full()
+                                                            .bg(if connected {
+                                                                pal.green
+                                                            } else {
+                                                                pal.amber
+                                                            }),
+                                                    )
+                                                    .child(if connected {
+                                                        "Wi-Fi · 已连接"
+                                                    } else {
+                                                        "附近发现"
+                                                    }),
+                                            )
+                                            .when_some(battery.filter(|_| connected), |el, bat| {
+                                                let (bat_icon, bat_bg, bat_fg) = if bat.charging {
+                                                    (AppIcon::BatteryCharging, pal.green_soft, pal.green_text)
+                                                } else if bat.percent <= 20 {
+                                                    (AppIcon::BatteryLow, pal.red_soft, pal.red)
+                                                } else if bat.percent <= 60 {
+                                                    (AppIcon::BatteryMedium, pal.card_subtle, pal.text_secondary)
+                                                } else {
+                                                    (AppIcon::BatteryFull, pal.card_subtle, pal.text_secondary)
+                                                };
+                                                el.child(
+                                                    h_flex()
+                                                        .flex_shrink_0()
+                                                        .px(px(6.0))
+                                                        .py(px(1.5))
+                                                        .rounded_full()
+                                                        .bg(bat_bg)
+                                                        .items_center()
+                                                        .gap(px(3.0))
+                                                        .text_size(px(10.0))
+                                                        .font_semibold()
+                                                        .text_color(bat_fg)
+                                                        .child(
+                                                            theme::icon(bat_icon)
+                                                                .size(px(11.0))
+                                                                .text_color(bat_fg),
+                                                        )
+                                                        .child(format!("{}%", bat.percent)),
+                                                )
+                                            })
+                                            .when(peer_issue.is_some(), |el| {
+                                                el.child(
+                                                    h_flex()
+                                                        .id(gpui_kit::SharedString::from(format!(
+                                                            "{id_prefix}-list-err-{idx}"
+                                                        )))
+                                                        .flex_shrink_0()
+                                                        .h(px(20.0))
+                                                        .px(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(pal.red_soft)
+                                                        .border_1()
+                                                        .border_color(pal.red_border)
+                                                        .items_center()
+                                                        .gap(px(3.0))
+                                                        .cursor_pointer()
+                                                        .text_size(px(10.0))
+                                                        .font_semibold()
+                                                        .text_color(pal.red)
+                                                        .hover(move |s| s.bg(pal.red_border))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.toggle_inspect_peer_error(peer_key, cx);
+                                                        }))
+                                                        .child(
+                                                            theme::icon(AppIcon::TriangleAlert)
+                                                                .size(px(11.0))
+                                                                .text_color(pal.red),
+                                                        )
+                                                        .child(if inspecting_issue {
+                                                            "收起原因"
+                                                        } else {
+                                                            "查看异常"
+                                                        }),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(theme::FONT_XS))
+                                            .text_color(pal.text_muted)
+                                            .child(subline),
+                                    ),
                             ),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap(px(6.0))
-                    .when(!connected && app.account.is_some(), |el| {
-                        el.child(
-                            div()
-                                .id(gpui_kit::SharedString::from(format!(
-                                    "{id_prefix}-list-conn-{idx}"
-                                )))
-                                .flex_shrink_0()
-                                .h(px(28.0))
-                                .px(px(10.0))
-                                .rounded(px(8.0))
-                                .bg(pal.card_bg)
-                                .border_1()
-                                .border_color(pal.border)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .whitespace_nowrap()
-                                .text_size(px(11.5))
-                                .font_semibold()
-                                .text_color(pal.text_primary)
-                                .hover(move |s| s.bg(pal.card_hover))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.connect_device(dev_conn.clone());
-                                    cx.notify();
-                                }))
-                                .child("连接"),
-                        )
-                    })
-                    .when(can_ring, |el| {
-                        let ring_bg = if is_ringing { pal.amber_soft } else { pal.card_bg };
-                        let ring_border = if is_ringing { pal.amber_border } else { pal.border };
-                        let ring_fg = if is_ringing { pal.amber } else { pal.text_primary };
-                        let ring_icon = if is_ringing { AppIcon::BellRing } else { AppIcon::Bell };
-                        let next_enabled = !is_ringing;
-                        el.child(
-                            div()
-                                .id(gpui_kit::SharedString::from(format!(
-                                    "{id_prefix}-list-ring-{idx}"
-                                )))
-                                .flex_shrink_0()
-                                .h(px(28.0))
-                                .px(px(9.0))
-                                .rounded(px(8.0))
-                                .bg(ring_bg)
-                                .border_1()
-                                .border_color(ring_border)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(4.0))
-                                .cursor_pointer()
-                                .whitespace_nowrap()
-                                .text_size(px(11.5))
-                                .font_semibold()
-                                .text_color(ring_fg)
-                                .hover(move |s| s.bg(pal.card_hover))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_ring_phone(peer_key, next_enabled, cx);
-                                }))
-                                .child(
-                                    theme::icon(ring_icon)
-                                        .size(px(12.0))
-                                        .text_color(ring_fg),
-                                )
-                                .child(if is_ringing { "停止响铃" } else { "响铃" }),
-                        )
-                    })
-                    .when(can_mirror, |el| {
-                        el.child(
-                            div()
-                                .id(gpui_kit::SharedString::from(format!(
-                                    "{id_prefix}-list-mirror-{idx}"
-                                )))
-                                .flex_shrink_0()
-                                .h(px(28.0))
-                                .px(px(9.0))
-                                .rounded(px(8.0))
-                                .bg(pal.accent_soft)
-                                .border_1()
-                                .border_color(pal.accent_border)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(4.0))
-                                .cursor_pointer()
-                                .whitespace_nowrap()
-                                .text_size(px(11.5))
-                                .font_semibold()
-                                .text_color(pal.accent)
-                                .hover(move |s| s.bg(pal.card_hover))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.launch_mirror(Some(dev_mirror.clone()), None, cx);
-                                }))
-                                .child(
-                                    theme::icon(AppIcon::MonitorPlay)
-                                        .size(px(12.5))
-                                        .text_color(pal.accent),
-                                )
-                                .child("投屏"),
-                        )
-                    })
+                    )
                     .child(
-                        div()
-                            .id(gpui_kit::SharedString::from(format!(
-                                "{id_prefix}-list-send-{idx}"
-                            )))
+                        h_flex()
                             .flex_shrink_0()
-                            .h(px(28.0))
-                            .px(px(10.0))
-                            .rounded(px(8.0))
-                            .bg(pal.accent)
-                            .flex()
                             .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .whitespace_nowrap()
-                            .text_size(px(11.5))
-                            .font_semibold()
-                            .text_color(pal.accent_fg)
-                            .hover(move |s| s.bg(pal.accent_hover))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.trigger_device_send(dev_send.clone(), window, cx);
-                            }))
-                            .child(send_label),
+                            .gap(px(6.0))
+                            .when(!connected && app.account.is_some(), |el| {
+                                el.child(
+                                    div()
+                                        .id(gpui_kit::SharedString::from(format!(
+                                            "{id_prefix}-list-conn-{idx}"
+                                        )))
+                                        .flex_shrink_0()
+                                        .h(px(28.0))
+                                        .px(px(10.0))
+                                        .rounded_full()
+                                        .bg(pal.subtle_btn_bg)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .whitespace_nowrap()
+                                        .text_size(px(11.5))
+                                        .font_semibold()
+                                        .text_color(pal.text_primary)
+                                        .hover(move |s| s.bg(pal.subtle_btn_hover))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.connect_device(dev_conn.clone());
+                                            cx.notify();
+                                        }))
+                                        .child("连接"),
+                                )
+                            })
+                            .when(can_ring, |el| {
+                                let ring_bg = if is_ringing {
+                                    pal.amber_soft
+                                } else {
+                                    pal.subtle_btn_bg
+                                };
+                                let ring_fg = if is_ringing {
+                                    pal.amber
+                                } else {
+                                    pal.text_primary
+                                };
+                                let ring_icon = if is_ringing {
+                                    AppIcon::BellRing
+                                } else {
+                                    AppIcon::Bell
+                                };
+                                let next_enabled = !is_ringing;
+                                el.child(
+                                    div()
+                                        .id(gpui_kit::SharedString::from(format!(
+                                            "{id_prefix}-list-ring-{idx}"
+                                        )))
+                                        .flex_shrink_0()
+                                        .h(px(28.0))
+                                        .px(px(10.0))
+                                        .rounded_full()
+                                        .bg(ring_bg)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(4.0))
+                                        .cursor_pointer()
+                                        .whitespace_nowrap()
+                                        .text_size(px(11.5))
+                                        .font_semibold()
+                                        .text_color(ring_fg)
+                                        .hover(move |s| s.bg(pal.subtle_btn_hover))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_ring_phone(peer_key, next_enabled, cx);
+                                        }))
+                                        .child(
+                                            theme::icon(ring_icon)
+                                                .size(px(12.0))
+                                                .text_color(ring_fg),
+                                        )
+                                        .child(if is_ringing { "停止响铃" } else { "响铃" }),
+                                )
+                            })
+                            .when(can_mirror, |el| {
+                                el.child(
+                                    div()
+                                        .id(gpui_kit::SharedString::from(format!(
+                                            "{id_prefix}-list-mirror-{idx}"
+                                        )))
+                                        .flex_shrink_0()
+                                        .h(px(28.0))
+                                        .px(px(10.0))
+                                        .rounded_full()
+                                        .bg(pal.accent_soft)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(4.0))
+                                        .cursor_pointer()
+                                        .whitespace_nowrap()
+                                        .text_size(px(11.5))
+                                        .font_semibold()
+                                        .text_color(pal.accent)
+                                        .hover(move |s| s.bg(pal.subtle_btn_hover))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.launch_mirror(Some(dev_mirror.clone()), None, cx);
+                                        }))
+                                        .child(
+                                            theme::icon(AppIcon::MonitorPlay)
+                                                .size(px(12.5))
+                                                .text_color(pal.accent),
+                                        )
+                                        .child("投屏"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(gpui_kit::SharedString::from(format!(
+                                        "{id_prefix}-list-send-{idx}"
+                                    )))
+                                    .flex_shrink_0()
+                                    .h(px(28.0))
+                                    .px(px(11.0))
+                                    .rounded_full()
+                                    .bg(pal.accent)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.5))
+                                    .font_semibold()
+                                    .text_color(pal.accent_fg)
+                                    .hover(move |s| s.bg(pal.accent_hover))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.select_peer(peer_key, cx);
+                                        this.trigger_device_send(dev_send.clone(), window, cx);
+                                    }))
+                                    .child(send_label),
+                            ),
                     ),
             );
 
-        card = card.child(row);
+        if inspecting_issue
+            && let Some(issue) = peer_issue
+        {
+            device_card = device_card.child(render_device_issue_panel(
+                id_prefix, peer_key, &dev.name, issue, pal, cx,
+            ));
+        }
+
+        stack = stack.child(device_card);
     }
 
-    card
+    stack
 }
 
 #[cfg(test)]

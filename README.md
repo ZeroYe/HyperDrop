@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ZeroYe/HyperDrop/releases/latest"><strong>下载最新 Release (v1.2.0)</strong></a> ·
+  <a href="https://github.com/ZeroYe/HyperDrop/releases/latest"><strong>下载最新 Release (v1.2.1)</strong></a> ·
   <a href="#核心特性">核心特性</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#架构与性能">架构与性能</a> ·
@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 1.2.0" src="https://img.shields.io/badge/Version-v1.2.0-2563EB">
+  <img alt="Version 1.2.1" src="https://img.shields.io/badge/Version-v1.2.1-2563EB">
   <img alt="Platform Windows x64" src="https://img.shields.io/badge/Platform-Windows%20x64-0078D4">
   <img alt="UI GPUI" src="https://img.shields.io/badge/UI-GPUI%20%2B%20gpui--kit-0F766E">
   <img alt="Peak Speed 60+ MB/s" src="https://img.shields.io/badge/Speed-60%2B%20MB%2Fs-F59E0B">
@@ -32,13 +32,15 @@
 ## 核心特性
 
 - **GPUI + `gpui-kit` 纯 Rust 原生界面**：Direct3D 11 硬件加速，零 Electron / WebView 开销，支持浅色 / 深色 / 跟随系统主题、强调色与圆角自定义，自动优先渲染 `MiSans` / `Microsoft YaHei UI`。
-- **矢量雷达交互 & 实时取消传输**：
-  - 主页支持 **雷达 / 列表** 一键切换，可拖拽文件直接投放到目标设备，也可在底部暂存区添加文件、文件夹或粘贴剪贴板内容；
+- **矢量雷达 / 悬浮设备卡片、多设备拖放与剪贴板图片预览**：
+  - 主页支持 **雷达 / 列表** 一键切换，列表展示悬浮设备状态卡片（选中态高亮、在线状态圆点、电量徽章与可点击查看失败原因的红色异常警告角标）；
+  - **多设备智能拖放**：直接拖到目标设备卡片或雷达节点即刻定向发送，拖到窗口其他区域且有 2 台及以上设备在线时弹出目标设备选择器（支持 `↑`/`↓`/`Enter`/`Esc`）；
+  - **剪贴板图片发送前预览确认**：点击「发剪贴板图」或「粘贴」检测到剪贴板图片时弹出分页预览窗（单图大图 / 多图 2×2 网格、`←`/`→` 翻页、`Esc` 取消并自动清理临时文件）；
   - 支持资源管理器右键菜单与「发送到」直唤独立紧凑发送窗口（`--send-ui`）；
   - 传输等待对端确认或传输过程中，主窗口与独立发送窗口均提供 **「取消发送 / 取消接收」** 按钮，一键中止并保留待发文件队列。
 - **扩展插件管理中心 & 独立妙享桌面投屏插件（`hyperdrop-mirror`）**：
   - 内置 **「扩展插件」** 页面按需下载安装独立扩展模块（SHA-256 严格校验、免 API 限流直链、支持离线导入本地 ZIP），主程序保持轻量；
-  - 独立进程运行的 `hyperdrop-mirror` 插件通过本地挑战-响应认证 IPC 复用主程序会话，内置纯 Rust WFD RTSP/RTP + MPEG-2 TS 音视频解复用 + OpenH264 实时解码 + `symphonia` AAC-LC / WFD LPCM Windows WASAPI 音频播放，支持手机主屏镜像、最近应用独立小窗、横竖屏自动缩放窗口、静音切换及键鼠/横向滚轮反控，插件异常退出绝不影响主程序文件传输与剪贴板同步。
+  - 独立进程运行的 `hyperdrop-mirror` 插件通过本地挑战-响应认证 IPC 复用主程序会话，内置纯 Rust WFD RTSP/RTP + MPEG-2 TS 音视频解复用 + OpenH264 实时解码 + `symphonia` AAC-LC / WFD LPCM Windows WASAPI 实时音频播放，支持手机主屏镜像、最近应用独立小窗、横竖屏自动缩放窗口、静音切换、`F6` / `Esc` 画面与本地工具栏双焦点隔离，以及键鼠/横向滚轮反控，插件异常退出绝不影响主程序文件传输与剪贴板同步。
 - **双向高速文件互传（实测 `60+ MB/s`）**：
   - 原生调用 Windows `wlanapi.dll` + ACM 事件回调快速接入小米手机 / 平板 5 GHz Wi-Fi Direct 热点（`DIRECT-...`），支持有线电脑 15 秒热点热复用（全程不断有线网）；
   - 8 通道并发 MiExpress TCP + `AES-128-GCM` 硬件加速 + 4 MiB 套接字缓冲。
@@ -62,7 +64,7 @@
 
 ### 1. 下载运行（Windows 10 / 11 x64）
 
-前往 [**GitHub Releases**](https://github.com/ZeroYe/HyperDrop/releases/latest) 下载 `HyperDrop-v1.2.0-win64.zip`（或单文件 `hyperdrop.exe`），解压到固定目录后双击运行 `hyperdrop.exe`：
+前往 [**GitHub Releases**](https://github.com/ZeroYe/HyperDrop/releases/latest) 下载 `HyperDrop-v1.2.1-win64.zip`（或单文件 `hyperdrop.exe`），解压到固定目录后双击运行 `hyperdrop.exe`：
 
 1. **放行防火墙（推荐首次点击一次）**：打开左侧 **「诊断与日志」** 或 **「传输与剪贴板」** → 点击 **「一键放行防火墙（自动提权）」** → 在系统 UAC 弹窗点击「是」。
 2. **扫码登录**：打开左侧 **「小米账号」** → 使用同一小米账号的手机或平板扫码登录。
@@ -82,7 +84,7 @@ cargo build --release --target x86_64-pc-windows-msvc
 可选使用打包脚本生成便携发布压缩包、独立插件包与校验文件：
 
 ```powershell
-pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Version 1.2.0
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Version 1.2.1
 ```
 
 ---
@@ -133,7 +135,7 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 - **开启代理 / TUN 模式时连接异常**：
   HyperDrop 已自动通过 `IP_UNICAST_IF` 绕过常见代理网卡；若代理仍劫持回包，可将 `192.168.49.0/24` 与 `192.168.0.0/16` 加入 TUN 绕过列表。
 - **日志与数据路径**：
-  - 数据与日志：`%LOCALAPPDATA%\zeroye\hyperdrop\`（日志位于 `data\logs\daemon.log`）
+  - 数据与日志：`%LOCALAPPDATA%\zeroye\hyperdrop\`（主程序日志位于 `data\logs\daemon.log`，投屏插件日志位于 `data\logs\mirror.log`）
   - 配置文件：`%APPDATA%\zeroye\hyperdrop\config.json`
 - **卸载与清理**：
   在设置中关闭「开机自启」与「右键菜单」，右键托盘退出软件即可（也可运行发布包内附带的 `一键卸载还原.bat`）。如需移除防火墙规则，可在 Windows 高级安全防火墙中删除 `HyperDrop-Inbound-TCP` 与 `HyperDrop-Inbound-UDP`。
@@ -143,7 +145,7 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 ## 致谢与免责声明
 
 - 本项目为个人开源、非商业的独立协议兼容实现，与小米科技有限责任公司无任何隶属、授权或合作关系；不包含任何小米官方闭源二进制、DLL、驱动或官方商标资产。
-- 底层协议与核心组件参考和改编自 MIT 开源项目 [ZeroFormStudio/HyperClix](https://github.com/ZeroFormStudio/HyperClix)、[Aurum807/mi-hyperconnect-lite](https://github.com/Aurum807/mi-hyperconnect-lite) 与 `skywind3000/kcp`（详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)），界面设计灵感参考 [nekodrop](https://github.com/zheznanohana/nekodrop)。
+- 底层协议与核心组件参考和改编自 MIT 开源项目 [ZeroFormStudio/HyperClix](https://github.com/ZeroFormStudio/HyperClix)、[Aurum807/mi-hyperconnect-lite](https://github.com/Aurum807/mi-hyperconnect-lite) 与 `skywind3000/kcp`（详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)），界面设计灵感参考 [nekodrop](https://github.com/zheznanohana/nekodrop) 与 [YuKongA/oplus-connect](https://github.com/YuKongA/oplus-connect)。
 
 ## License
 

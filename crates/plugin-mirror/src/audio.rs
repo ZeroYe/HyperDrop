@@ -7,7 +7,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
 };
 use symphonia::{
@@ -20,11 +20,25 @@ use symphonia::{
 };
 
 pub const MEDIA_AUDIO_RATE: u32 = 48_000;
+/// Default local PC mirror playback gain (80% -> ~-4 dB on quadratic loudness curve).
+pub const DEFAULT_MIRROR_VOLUME_BP: u32 = 8_000;
 const GAIN_RAMP_FRAMES: usize = 64;
 const ADTS_SAMPLE_RATES: [u32; 13] = [
     96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
     7_350,
 ];
+
+/// Resolve whether a phone `ScreenConfiguration` update carries an authoritative non-zero volume.
+///
+/// Full-screen desktop mirroring on HyperOS leaves `supports_volume = false, volume_value = 0`;
+/// treating that default `0` as a PC playback gain would silence all mirror audio.
+pub fn resolved_config_volume(supports_volume: bool, volume_value: i32) -> Option<u32> {
+    if supports_volume && volume_value > 0 {
+        Some((volume_value as u32).min(10_000))
+    } else {
+        None
+    }
+}
 
 /// Map HyperOS mirror volume basis points (`0..=10_000`) + mute state to a perceptual amplitude
 /// multiplier (`0.0..=1.0`) using a quadratic taper (matches Android/HyperClix loudness curve).
@@ -133,11 +147,6 @@ impl PlaybackRing {
         }
         count * 2
     }
-
-    fn clear(&mut self) {
-        self.samples.clear();
-        self.primed = false;
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,7 +161,8 @@ fn parse_adts_header(buf: &[u8]) -> Option<AdtsHeader> {
     if buf.len() < 7 {
         return None;
     }
-    if buf[0] != 0xFF || (buf[1] & 0xF0) != 0xF0 {
+    // 12-bit syncword 0xFFF + 2-bit layer MUST be 00 (ID bit 3 and protection_absent bit 0 may vary).
+    if buf[0] != 0xFF || (buf[1] & 0xF6) != 0xF0 {
         return None;
     }
     let protection_absent = (buf[1] & 0x01) != 0;
@@ -189,7 +199,7 @@ fn extract_adts_frames(carry: &mut Vec<u8>, incoming: &[u8]) -> Vec<(AdtsHeader,
 
     let mut offset = 0usize;
     while offset + 7 <= carry.len() {
-        if carry[offset] != 0xFF || (carry[offset + 1] & 0xF0) != 0xF0 {
+        if carry[offset] != 0xFF || (carry[offset + 1] & 0xF6) != 0xF0 {
             offset += 1;
             continue;
         }
@@ -302,12 +312,20 @@ pub struct MirrorAudioPipeline {
     output_init_attempted: bool,
     volume_bp: Arc<AtomicU32>,
     muted: Arc<AtomicBool>,
+    frames_decoded: Arc<AtomicU64>,
+    last_error: Arc<Mutex<Option<String>>>,
+    decode_errors: u64,
     current_scale: f64,
     first_frame_logged: bool,
 }
 
 impl MirrorAudioPipeline {
-    pub fn new(volume_bp: Arc<AtomicU32>, muted: Arc<AtomicBool>) -> Self {
+    pub fn new(
+        volume_bp: Arc<AtomicU32>,
+        muted: Arc<AtomicBool>,
+        frames_decoded: Arc<AtomicU64>,
+        last_error: Arc<Mutex<Option<String>>>,
+    ) -> Self {
         let samples_20ms = (MEDIA_AUDIO_RATE / 50).max(1) as usize * 2;
         // Prebuffer 40 ms (2 * 20ms), cap at 160 ms (8 * 20ms).
         let ring = Arc::new(Mutex::new(PlaybackRing::new(
@@ -330,20 +348,18 @@ impl MirrorAudioPipeline {
             output_init_attempted: false,
             volume_bp,
             muted,
+            frames_decoded,
+            last_error,
+            decode_errors: 0,
             current_scale,
             first_frame_logged: false,
         }
     }
 
-    pub fn reset(&mut self) {
+    /// Clear incomplete ADTS framing bytes on a transient RTP discontinuity without flushing
+    /// already-decoded audio frames queued in the WASAPI ring buffer.
+    pub fn reset_stream_sync(&mut self) {
         self.adts_carry.clear();
-        if let Some((_, ref mut dec)) = self.decoder {
-            dec.reset();
-        }
-        self.ring
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
     }
 
     /// Decode an incoming WFD audio access unit (ADTS AAC or LPCM) and push into the OS audio ring.
@@ -353,34 +369,66 @@ impl MirrorAudioPipeline {
             self.output_init_attempted = true;
             match device::DeviceStream::start(MEDIA_AUDIO_RATE, self.ring.clone()) {
                 Ok(stream) => {
-                    tracing::info!("[audio] mirror WASAPI 48kHz stereo output started");
+                    tracing::info!(
+                        "[audio] mirror WASAPI 48kHz stereo output started (vol_bp={} muted={})",
+                        self.volume_bp.load(Ordering::Relaxed),
+                        self.muted.load(Ordering::Relaxed)
+                    );
+                    *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     self._output = Some(stream);
                 }
                 Err(err) => {
-                    tracing::warn!("[audio] failed to start mirror audio output: {err:#}");
+                    let msg = format!("{err:#}");
+                    tracing::warn!("[audio] failed to start mirror audio output: {msg}");
+                    *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
                 }
             }
         }
 
-        match unit.codec {
+        let produced = match unit.codec {
             AudioCodec::WfdLpcm => {
                 decode_wfd_lpcm(&unit.data, &mut self.pcm_scratch);
                 if self.pcm_scratch.is_empty() {
-                    return 0;
+                    0
+                } else {
+                    if !self.first_frame_logged {
+                        self.first_frame_logged = true;
+                        tracing::info!(
+                            "[audio] first mirror WFD LPCM frame decoded: samples={}",
+                            self.pcm_scratch.len() / 2
+                        );
+                    }
+                    self.finish_and_enqueue(MEDIA_AUDIO_RATE)
                 }
-                self.finish_and_enqueue(MEDIA_AUDIO_RATE)
             }
             AudioCodec::AacAdts => {
                 let frames = extract_adts_frames(&mut self.adts_carry, &unit.data);
                 let mut total_frames = 0usize;
                 for (hdr, raw_au) in frames {
-                    if let Ok(n) = self.decode_aac_frame(hdr, &raw_au) {
-                        total_frames += n;
+                    match self.decode_aac_frame(hdr, &raw_au) {
+                        Ok(n) => total_frames += n,
+                        Err(err) => {
+                            self.decode_errors += 1;
+                            if self.decode_errors <= 5 || self.decode_errors.is_multiple_of(100) {
+                                tracing::warn!(
+                                    "[audio] AAC decode error #{}: rate={}Hz ch={} len={} err={err:#}",
+                                    self.decode_errors,
+                                    hdr.sample_rate,
+                                    hdr.channels,
+                                    raw_au.len()
+                                );
+                            }
+                        }
                     }
                 }
                 total_frames
             }
+        };
+        if produced > 0 {
+            self.frames_decoded
+                .fetch_add(produced as u64, Ordering::Relaxed);
         }
+        produced
     }
 
     fn decode_aac_frame(&mut self, hdr: AdtsHeader, raw_au: &[u8]) -> Result<usize> {
@@ -445,10 +493,11 @@ impl MirrorAudioPipeline {
         if !self.first_frame_logged {
             self.first_frame_logged = true;
             tracing::info!(
-                "[audio] first mirror AAC frame decoded: rate={}Hz channels={} samples={}",
+                "[audio] first mirror AAC frame decoded: rate={}Hz channels={} samples={} vol_bp={}",
                 hdr.sample_rate,
                 hdr.channels,
-                self.pcm_scratch.len() / 2
+                self.pcm_scratch.len() / 2,
+                self.volume_bp.load(Ordering::Relaxed)
             );
         }
         Ok(self.finish_and_enqueue(hdr.sample_rate))
@@ -496,10 +545,11 @@ mod device {
         Win32::{
             Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
             Media::Audio::{
-                AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-                AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-                WAVE_FORMAT_PCM, WAVEFORMATEX, eMultimedia, eRender,
+                AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioRenderClient,
+                IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX,
+                eMultimedia, eRender,
             },
             System::{
                 Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
@@ -619,6 +669,14 @@ mod device {
         }
         let capacity = unsafe { client.GetBufferSize()? };
         let render: IAudioRenderClient = unsafe { client.GetService()? };
+
+        // Pre-fill initial buffer with silence before Start() so every Windows audio driver
+        // (including USB DACs, Bluetooth headsets, and virtual endpoints) reliably fires the
+        // first event callback.
+        if capacity > 0 {
+            let _buf = unsafe { render.GetBuffer(capacity)? };
+            unsafe { render.ReleaseBuffer(capacity, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)? };
+        }
 
         let handles = [stop.raw(), event.raw()];
         unsafe { client.Start() }.context("start WASAPI audio client")?;
@@ -752,17 +810,30 @@ mod tests {
     }
 
     #[test]
+    fn resolved_config_volume_ignores_default_zero_and_unsupported() {
+        assert_eq!(resolved_config_volume(false, 0), None);
+        assert_eq!(resolved_config_volume(false, 6_000), None);
+        assert_eq!(resolved_config_volume(true, 0), None);
+        assert_eq!(resolved_config_volume(true, -1), None);
+        assert_eq!(resolved_config_volume(true, 7_500), Some(7_500));
+        assert_eq!(resolved_config_volume(true, 15_000), Some(10_000));
+    }
+
+    #[test]
     fn symphonia_aac_pipeline_decodes_adts_frame() {
         // Minimal valid 48kHz stereo AAC-LC silent CPE access unit.
         let silent_cpe = [0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C];
         let adts = make_adts_frame(&silent_cpe);
-        let vol = Arc::new(AtomicU32::new(8_000));
+        let vol = Arc::new(AtomicU32::new(DEFAULT_MIRROR_VOLUME_BP));
         let muted = Arc::new(AtomicBool::new(false));
-        let mut pipe = MirrorAudioPipeline::new(vol, muted);
+        let frames = Arc::new(AtomicU64::new(0));
+        let last_err = Arc::new(Mutex::new(None));
+        let mut pipe = MirrorAudioPipeline::new(vol, muted, frames.clone(), last_err);
         let decoded_frames = pipe.push_unit(&AudioAccessUnit {
             codec: AudioCodec::AacAdts,
             data: adts,
         });
         assert_eq!(decoded_frames, 1024);
+        assert_eq!(frames.load(Ordering::Relaxed), 1024);
     }
 }
